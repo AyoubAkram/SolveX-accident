@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SolveX - Dispatch dashboard</title>
+<link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+<style>
+  :root {
+    --bg: #0a0f1a; --panel: #0f1729; --card: #141f36; --line: #22304d; --text: #e8edf6; --muted: #8a99b5;
+    --red: #ff5d5d; --orange: #ffb020; --green: #3ddc97; --gray: #7d8aa5; --blue: #4c9aff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  .muted { color: var(--muted); }
+  .hidden { display: none !important; }
+
+  #app { height: 100%; display: grid; grid-template-columns: 390px 1fr; grid-template-rows: 56px 1fr; }
+
+  /* ---------- top bar ---------- */
+  header { grid-column: 1 / -1; display: flex; align-items: center; gap: 22px; padding: 0 18px;
+    background: var(--panel); border-bottom: 1px solid var(--line); }
+  .logo { font-weight: 800; font-size: 18px; letter-spacing: .5px; }
+  .logo b { color: var(--red); }
+  .logo small { font-weight: 500; color: var(--muted); font-size: 12px; margin-left: 8px; letter-spacing: 0; }
+  .stats { display: flex; gap: 10px; margin-left: 8px; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 4px 12px; text-align: center; min-width: 78px; }
+  .stat b { display: block; font-size: 18px; line-height: 1.1; }
+  .stat span { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  .stat.alarm b { color: var(--red); }
+  .spacer { flex: 1; }
+  .pill { font-size: 12px; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--muted); }
+  .pill.live { color: var(--green); border-color: rgba(61,220,151,.5); }
+  .pill.down { color: var(--orange); border-color: rgba(255,176,32,.5); }
+  .pill.on { color: var(--blue); border-color: rgba(76,154,255,.6); }
+  #clock { font-variant-numeric: tabular-nums; color: var(--muted); min-width: 70px; text-align: right; }
+
+  /* ---------- left: alert list ---------- */
+  #side { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  .tabs { display: flex; gap: 6px; padding: 12px 12px 8px; }
+  .tabs button { flex: 1; padding: 8px; border-radius: 10px; border: 1px solid var(--line); background: transparent; color: var(--muted); }
+  .tabs button.on { background: var(--card); color: var(--text); border-color: #34476e; }
+  #list { overflow: auto; padding: 4px 12px 16px; flex: 1; }
+  .empty { color: var(--muted); text-align: center; padding: 28px 12px; border: 1px dashed var(--line); border-radius: 12px; margin-top: 8px; }
+
+  .card { background: var(--card); border: 1px solid var(--line); border-left: 5px solid var(--gray);
+    border-radius: 12px; padding: 11px 12px; margin-top: 10px; cursor: pointer; }
+  .card:hover { border-color: #3a4f7c; }
+  .card.red { border-left-color: var(--red); } .card.orange { border-left-color: var(--orange); }
+  .card.green { border-left-color: var(--green); }
+  .card.sel { outline: 2px solid var(--blue); outline-offset: 1px; }
+  .card.closed { opacity: .55; }
+  .card.fresh { animation: flash 1.2s ease-out 3; }
+  @keyframes flash { from { background: #2d4272; } to { background: var(--card); } }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .row .grow { flex: 1; }
+  .since { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; }
+  .facts { margin-top: 7px; color: #c3cde0; }
+  .where { margin-top: 3px; font-size: 12px; color: var(--muted); }
+
+  .chip { padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 800; letter-spacing: .5px; }
+  .chip.red { background: rgba(255,93,93,.16); color: var(--red); }
+  .chip.orange { background: rgba(255,176,32,.16); color: var(--orange); }
+  .chip.green { background: rgba(61,220,151,.16); color: var(--green); }
+  .chip.pending { background: rgba(125,138,165,.18); color: var(--gray); }
+  .badge { font-size: 11px; padding: 3px 8px; border-radius: 6px; background: #1d2b4a; color: #b8c5e0; }
+  .badge.st-received { background: rgba(255,93,93,.14); color: #ff9a9a; }
+  .badge.st-dispatched { background: rgba(76,154,255,.16); color: #8fbfff; }
+  .badge.st-arrived { background: rgba(61,220,151,.14); color: #7fe8bd; }
+  .badge.src { background: transparent; border: 1px solid var(--line); color: var(--muted); }
+
+  /* ---------- map ---------- */
+  #mapwrap { position: relative; min-height: 0; }
+  #map { position: absolute; inset: 0; background-color: #0d1424;
+    background-image: linear-gradient(#16213a 1px, transparent 1px), linear-gradient(90deg, #16213a 1px, transparent 1px);
+    background-size: 48px 48px; }
+  .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.92) contrast(.88) saturate(.7); }
+  .leaflet-container { font: inherit; }
+  .legend { position: absolute; left: 12px; bottom: 12px; z-index: 900; background: rgba(15,23,41,.92);
+    border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; font-size: 12px; display: flex; gap: 12px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 5px; vertical-align: -1px; }
+
+  .mk { width: 26px; height: 26px; border-radius: 50%; border: 3px solid #fff; display: grid; place-items: center;
+    box-shadow: 0 2px 8px rgba(0,0,0,.55); position: relative; color: var(--gray); background: var(--gray); }
+  .mk i { width: 8px; height: 8px; border-radius: 50%; background: #fff; }
+  .mk.red { background: var(--red); color: var(--red); } .mk.orange { background: var(--orange); color: var(--orange); }
+  .mk.green { background: var(--green); color: var(--green); }
+  .mk.closed { opacity: .4; }
+  .mk.sel { transform: scale(1.3); }
+  .mk.received::after { content: ""; position: absolute; inset: -10px; border-radius: 50%; border: 2px solid currentColor; animation: ping 1.6s ease-out infinite; }
+  @keyframes ping { from { transform: scale(.6); opacity: .9; } to { transform: scale(1.4); opacity: 0; } }
+  .hk { width: 26px; height: 26px; border-radius: 8px; background: #2b4f8f; color: #fff; font-weight: 800; display: grid;
+    place-items: center; border: 2px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,.5); }
+  .hk.best { background: #1e6bff; box-shadow: 0 0 0 5px rgba(76,154,255,.35); }
+  @media (prefers-reduced-motion: reduce) { .mk.received::after, .card.fresh { animation: none; } }
+
+  /* ---------- detail panel ---------- */
+  #detail { position: absolute; top: 12px; right: 12px; bottom: 34px; width: 380px; z-index: 1100; overflow: auto;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 16px; box-shadow: 0 10px 40px rgba(0,0,0,.5); }
+  #detail h3 { margin: 0; font-size: 16px; }
+  #detail h4 { margin: 18px 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); }
+  .x { margin-left: auto; width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--line); background: transparent; }
+  .score { display: flex; align-items: center; gap: 14px; margin-top: 12px; }
+  .score .num { font-size: 40px; font-weight: 800; line-height: 1; }
+  .score .num small { font-size: 16px; color: var(--muted); font-weight: 500; }
+  .score.red .num { color: var(--red); } .score.orange .num { color: var(--orange); } .score.green .num { color: var(--green); }
+  .reasons { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .tag { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: #1c2a49; color: #c9d5ee; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .kv { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+  .kv span { display: block; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  .kv b { font-size: 15px; }
+  .kv b.bad { color: var(--red); } .kv b.warn { color: var(--orange); }
+  .loc { display: flex; gap: 8px; margin-top: 8px; }
+  .loc a, .loc button { flex: 1; text-align: center; padding: 8px; border-radius: 10px; border: 1px solid var(--line);
+    background: transparent; color: var(--text); text-decoration: none; font-size: 13px; }
+  .hosp { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
+  .hosp.best { border-color: var(--blue); }
+  .hosp .tags { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0 2px; }
+  .actions { display: grid; gap: 8px; margin-top: 18px; }
+  .btn { padding: 13px; border-radius: 12px; border: 1px solid var(--line); background: transparent; font-weight: 700; }
+  .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+  .btn.primary:disabled { opacity: .6; }
+
+  #banner { position: fixed; top: 66px; left: 50%; transform: translateX(-50%); z-index: 2000; display: flex; align-items: center; gap: 12px;
+    background: #2a1416; border: 1px solid var(--red); color: #ffd7d7; padding: 10px 14px; border-radius: 12px; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
+  #banner button { padding: 5px 12px; border-radius: 8px; border: 1px solid var(--red); background: transparent; }
+  #toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 2000; background: var(--card);
+    border: 1px solid var(--line); padding: 9px 16px; border-radius: 999px; }
+
+  @media (max-width: 900px) {
+    #app { grid-template-columns: 1fr; grid-template-rows: 56px 42vh 1fr; }
+    #mapwrap { grid-row: 2; } #side { grid-row: 3; border-right: 0; }
+    #detail { left: 8px; right: 8px; top: auto; bottom: 34px; width: auto; max-height: 70%; }
+    .stats .stat:nth-child(3), .logo small { display: none; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="logo">Solve<b>X</b><small>Dispatch</small></div>
+    <div class="stats">
+      <div class="stat"><b id="sActive">0</b><span>Active</span></div>
+      <div class="stat" id="sCritBox"><b id="sCrit">0</b><span>Critical</span></div>
+      <div class="stat"><b id="sNew">0</b><span>Unhandled</span></div>
+    </div>
+    <div class="spacer"></div>
+    <button id="soundBtn" class="pill">Sound off</button>
+    <span id="conn" class="pill down">Connecting...</span>
+    <span id="clock"></span>
+  </header>
+
+  <aside id="side">
+    <div class="tabs">
+      <button id="tabActive" class="on">Active</button>
+      <button id="tabAll">All</button>
+    </div>
+    <div id="list"></div>
+  </aside>
+
+  <div id="mapwrap">
+    <div id="map"></div>
+    <div class="legend">
+      <span><i style="background:var(--red)"></i>Critical</span>
+      <span><i style="background:var(--orange)"></i>Serious</span>
+      <span><i style="background:var(--green)"></i>Minor</span>
+      <span><i style="background:var(--gray)"></i>Pending</span>
+    </div>
+    <section id="detail" class="hidden"></section>
+  </div>
+</div>
+<div id="banner" class="hidden"></div>
+<div id="toast" class="hidden"></div>
+
+<script src="vendor/leaflet/leaflet.js"></script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+const LV_LABEL = { red: "CRITICAL", orange: "SERIOUS", green: "MINOR", pending: "PENDING" };
+const STATUS_LABEL = { received: "New", dispatched: "Dispatched", arrived: "On site", closed: "Closed" };
+const RANK = { red: 0, pending: 1, orange: 2, green: 3 };
+const ACTIONS = {
+  received:   [{ to: "dispatched", label: "Dispatch ambulance", cls: "primary" }, { to: "closed", label: "Mark as false alarm", cls: "" }],
+  dispatched: [{ to: "arrived", label: "Mark arrived on site", cls: "primary" }, { to: "closed", label: "Close alert", cls: "" }],
+  arrived:    [{ to: "closed", label: "Close alert", cls: "primary" }],
+  closed: [],
+};
+
+const state = { alerts: new Map(), selected: null, filter: "active", sound: false, fresh: new Set(), firstSnapshot: true };
+
+// ---------- helpers ----------
+const levelOf = (a) => { const l = a.analysis && a.analysis.severity && a.analysis.severity.level; return RANK[l] !== undefined && l !== "pending" ? l : "pending"; };
+const hospitalsOf = (a) => (a.analysis && Array.isArray(a.analysis.hospitals) ? a.analysis.hospitals : []);
+const okLL = (h) => h && Number.isFinite(h.lat) && Number.isFinite(h.lng);
+const yn = (v, none) => (v === true ? "Yes" : v === false ? "No" : none);
+function fmtElapsed(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return (h ? h + ":" + String(m).padStart(2, "0") : String(m)) + ":" + String(s).padStart(2, "0");
+}
+const fmtClock = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+let toastTimer;
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.classList.remove("hidden"); clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add("hidden"), 2600); }
+
+// ---------- map ----------
+const map = L.map("map").setView([36.7538, 3.0588], 11);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
+const markers = new Map();
+const hospLayer = L.layerGroup().addTo(map);
+
+function iconFor(a) {
+  const cls = ["mk", levelOf(a), a.status, a.id === state.selected ? "sel" : ""].join(" ");
+  return L.divIcon({ className: "", html: `<div class="${cls}"><i></i></div>`, iconSize: [26, 26], iconAnchor: [13, 13] });
+}
+
+function renderMarkers(list) {
+  const keep = new Set();
+  for (const a of list) {
+    keep.add(a.id);
+    const sig = levelOf(a) + "|" + a.status + "|" + (a.id === state.selected);
+    let m = markers.get(a.id);
+    if (!m) {
+      m = L.marker([a.data.lat, a.data.lng], { icon: iconFor(a) }).addTo(map);
+      m.on("click", () => select(a.id));
+      m._sig = sig; markers.set(a.id, m);
+    } else if (m._sig !== sig) { m.setIcon(iconFor(a)); m._sig = sig; }
+    m.setZIndexOffset(a.id === state.selected ? 1000 : levelOf(a) === "red" ? 500 : 0);
+  }
+  for (const [id, m] of markers) if (!keep.has(id)) { map.removeLayer(m); markers.delete(id); }
+}
+
+function renderHospitals() {
+  hospLayer.clearLayers();
+  const a = state.alerts.get(state.selected);
+  if (!a) return;
+  const hs = hospitalsOf(a).filter(okLL).slice(0, 3);
+  hs.forEach((h, i) => {
+    L.marker([h.lat, h.lng], { icon: L.divIcon({ className: "", html: `<div class="hk ${i === 0 ? "best" : ""}">H</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }), zIndexOffset: 300 })
+      .bindTooltip(esc(h.name)).addTo(hospLayer);
+  });
+  if (hs[0]) L.polyline([[a.data.lat, a.data.lng], [hs[0].lat, hs[0].lng]], { color: "#4c9aff", weight: 3, dashArray: "6 8" }).addTo(hospLayer);
+}
+
+// ---------- list ----------
+const passes = (a) => state.filter === "all" || a.status !== "closed";
+function visibleAlerts() {
+  return [...state.alerts.values()]
+    .filter((a) => passes(a) || a.id === state.selected)
+    .sort((a, b) => (a.status === "closed") - (b.status === "closed") || RANK[levelOf(a)] - RANK[levelOf(b)] || b.received_at - a.received_at);
+}
+
+function factsOf(d) {
+  return [
+    d.speed_before != null ? Math.round(d.speed_before) + " km/h" : "",
+    d.impact_g != null ? d.impact_g + " g" : "",
+    d.rollover ? "rollover" : "",
+    d.victims > 1 ? d.victims + " victims" : "1 victim",
+  ].filter(Boolean).join(" \u00b7 ");
+}
+
+function cardHTML(a) {
+  const d = a.data, lv = levelOf(a), sev = a.analysis && a.analysis.severity;
+  const since = a.status === "closed" ? `<span class="since">${esc(fmtClock(a.received_at))}</span>` : `<span class="since" data-since="${a.received_at}"></span>`;
+  return `<article class="card ${lv} ${a.status === "closed" ? "closed" : ""} ${a.id === state.selected ? "sel" : ""} ${state.fresh.has(a.id) ? "fresh" : ""}" data-id="${esc(a.id)}">
+    <div class="row"><span class="chip ${lv}">${LV_LABEL[lv]}${sev && sev.score != null ? " \u00b7 " + esc(sev.score) : ""}</span>
+      <span class="badge st-${esc(a.status)}">${STATUS_LABEL[a.status] || esc(a.status)}</span>${since}</div>
+    <div class="facts">${esc(factsOf(d))}</div>
+    <div class="where">${d.lat.toFixed(4)}, ${d.lng.toFixed(4)} &middot; ${esc(d.source)}</div>
+  </article>`;
+}
+
+function renderList(list) {
+  $("list").innerHTML = list.length ? list.map(cardHTML).join("") : `<div class="empty">No alerts yet. Waiting for the first one...</div>`;
+}
+
+function renderStats() {
+  const all = [...state.alerts.values()], active = all.filter((a) => a.status !== "closed");
+  $("sActive").textContent = active.length;
+  $("sCrit").textContent = active.filter((a) => levelOf(a) === "red").length;
+  $("sNew").textContent = active.filter((a) => a.status === "received").length;
+  $("sCritBox").classList.toggle("alarm", Number($("sCrit").textContent) > 0);
+  $("tabActive").textContent = "Active (" + active.length + ")";
+  $("tabAll").textContent = "All (" + all.length + ")";
+  $("tabActive").classList.toggle("on", state.filter === "active");
+  $("tabAll").classList.toggle("on", state.filter === "all");
+}
+
+// ---------- detail panel ----------
+function hospitalsHTML(a) {
+  const hs = hospitalsOf(a).slice(0, 3);
+  if (!hs.length) return `<div class="empty">Analysis pending. Hospital suggestions will appear here.</div>`;
+  return hs.map((h, i) => `<div class="hosp ${i === 0 ? "best" : ""}">
+      <div class="row"><strong>${esc(h.name)}</strong>${i === 0 ? '<span class="chip green grow-0">RECOMMENDED</span>' : ""}</div>
+      <div class="muted">${h.distance_km != null ? esc(h.distance_km) + " km" : ""}${h.eta_min != null ? " \u00b7 ~" + esc(h.eta_min) + " min" : ""}</div>
+      <div class="tags">${(h.capabilities || []).map((c) => `<span class="tag">${esc(c)}</span>`).join("")}</div>
+      ${h.why ? `<div class="muted">${esc(h.why)}</div>` : ""}</div>`).join("");
+}
+
+function renderDetail() {
+  const el = $("detail"), a = state.alerts.get(state.selected);
+  if (!a) { el.classList.add("hidden"); return; }
+  const st = el.scrollTop, d = a.data, lv = levelOf(a), sev = a.analysis && a.analysis.severity;
+  const sevHTML = sev
+    ? `<div class="score ${lv}"><div class="num">${esc(sev.score)}<small> / 100</small></div><span class="chip ${lv}">${LV_LABEL[lv]}</span></div>
+       <div class="reasons">${(sev.reasons || []).map((r) => `<span class="tag">${esc(r)}</span>`).join("")}</div>`
+    : `<div class="empty">Severity analysis pending.</div>`;
+  const acts = (ACTIONS[a.status] || []).map((x) => `<button class="btn ${x.cls}" data-to="${x.to}">${esc(x.label)}</button>`).join("");
+  el.innerHTML = `
+    <div class="row"><h3>Alert ${esc(a.id)}</h3><span class="badge st-${esc(a.status)}">${STATUS_LABEL[a.status] || esc(a.status)}</span>
+      <span class="badge src">${esc(d.source)}</span><button class="x" id="closeDetail" aria-label="Close">&times;</button></div>
+    <div class="muted" style="margin-top:4px">Received ${esc(fmtClock(a.received_at))}${a.status !== "closed" ? ' \u00b7 <span data-since="' + a.received_at + '"></span> ago' : ""}</div>
+    ${sevHTML}
+    <h4>Location</h4>
+    <div><b>${d.lat.toFixed(5)}, ${d.lng.toFixed(5)}</b> <span class="muted">${d.accuracy != null ? "\u00b1" + Math.round(d.accuracy) + " m" : "demo / no accuracy"}</span></div>
+    <div class="loc"><a href="https://www.google.com/maps?q=${d.lat},${d.lng}" target="_blank" rel="noopener">Open in Maps</a>
+      <button data-copy="${d.lat.toFixed(5)}, ${d.lng.toFixed(5)}">Copy coordinates</button></div>
+    <h4>Victim information</h4>
+    <div class="grid">
+      <div class="kv"><span>Conscious</span><b class="${d.conscious === false ? "bad" : d.conscious == null ? "warn" : ""}">${yn(d.conscious, "No answer")}</b></div>
+      <div class="kv"><span>Heavy bleeding</span><b class="${d.bleeding === true ? "bad" : d.bleeding == null ? "warn" : ""}">${yn(d.bleeding, "No answer")}</b></div>
+      <div class="kv"><span>Victims</span><b>${esc(d.victims)}</b></div>
+      <div class="kv"><span>Heart rate</span><b>${d.heart_rate != null ? esc(d.heart_rate) + " bpm" : "n/a"}</b></div>
+    </div>
+    <h4>Crash data</h4>
+    <div class="grid">
+      <div class="kv"><span>Impact</span><b>${d.impact_g != null ? esc(d.impact_g) + " g" : "n/a"}</b></div>
+      <div class="kv"><span>Speed before</span><b>${d.speed_before != null ? Math.round(d.speed_before) + " km/h" : "n/a"}</b></div>
+      <div class="kv"><span>Rollover</span><b class="${d.rollover ? "bad" : ""}">${d.rollover ? "Yes" : "No"}</b></div>
+      <div class="kv"><span>Device</span><b>${esc(d.device_id)}</b></div>
+    </div>
+    <h4>Recommended hospitals</h4>
+    ${hospitalsHTML(a)}
+    <div class="actions">${acts}</div>`;
+  el.classList.remove("hidden");
+  el.scrollTop = st;
+  tick();
+}
+
+// ---------- render everything ----------
+function renderAll() {
+  const list = visibleAlerts();
+  renderStats(); renderList(list); renderMarkers(list); renderHospitals(); renderDetail(); tick();
+}
+
+function select(id, fit = true) {
+  state.selected = id; renderAll();
+  const a = state.alerts.get(id);
+  if (!fit || !a) return;
+  const pts = [[a.data.lat, a.data.lng]];
+  const h = hospitalsOf(a).find(okLL);
+  if (h) pts.push([h.lat, h.lng]);
+  map.fitBounds(L.latLngBounds(pts), { paddingTopLeft: [60, 60], paddingBottomRight: [window.innerWidth > 900 ? 440 : 60, 60], maxZoom: 15 });
+}
+function fitAll() {
+  const pts = [...state.alerts.values()].filter((a) => a.status !== "closed").map((a) => [a.data.lat, a.data.lng]);
+  if (pts.length) map.fitBounds(L.latLngBounds(pts), { padding: [70, 70], maxZoom: 13 });
+}
+function deselect() { const had = state.selected; state.selected = null; renderAll(); if (had) fitAll(); }
+
+// ---------- live clock + elapsed timers ----------
+function tick() {
+  document.querySelectorAll("[data-since]").forEach((el) => { el.textContent = fmtElapsed(Date.now() / 1000 - Number(el.dataset.since)); });
+  $("clock").textContent = new Date().toLocaleTimeString();
+}
+setInterval(tick, 1000);
+
+// ---------- sound + banner ----------
+let audio = null;
+function beep(times) {
+  if (!state.sound || !audio) return;
+  for (let i = 0; i < times; i++) {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = 880; o.connect(g); g.connect(audio.destination);
+    const t = audio.currentTime + i * 0.28;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.25, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+    o.start(t); o.stop(t + 0.22);
+  }
+}
+$("soundBtn").onclick = () => {
+  state.sound = !state.sound;
+  if (state.sound) { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); beep(1); }
+  $("soundBtn").textContent = state.sound ? "Sound on" : "Sound off";
+  $("soundBtn").classList.toggle("on", state.sound);
+};
+let bannerTimer, bannerFor = null;
+function showBanner(a) {
+  const b = $("banner"); bannerFor = a.id;
+  b.innerHTML = `<b>NEW ALERT</b><span>${LV_LABEL[levelOf(a)]} &middot; ${esc(factsOf(a.data))}</span><button data-view="${esc(a.id)}">View</button>`;
+  b.classList.remove("hidden"); clearTimeout(bannerTimer); bannerTimer = setTimeout(() => b.classList.add("hidden"), 9000);
+}
+function onNewAlert(a) {
+  state.fresh.add(a.id); setTimeout(() => { state.fresh.delete(a.id); renderList(visibleAlerts()); tick(); }, 4000);
+  beep(levelOf(a) === "red" ? 3 : 1);
+  showBanner(a);
+  if (!state.selected) select(a.id);
+}
+
+// ---------- realtime connection ----------
+let retry = 0;
+function setConn(up) { const c = $("conn"); c.textContent = up ? "Live" : "Reconnecting..."; c.className = "pill " + (up ? "live" : "down"); }
+function connect() {
+  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  ws.onopen = () => { retry = 0; setConn(true); };
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type === "snapshot") {
+      state.alerts.clear(); m.alerts.forEach((a) => state.alerts.set(a.id, a));
+      renderAll();
+      if (state.firstSnapshot) {
+        state.firstSnapshot = false;
+        fitAll();
+      }
+    } else if (m.type === "alert_created") { state.alerts.set(m.alert.id, m.alert); renderAll(); onNewAlert(m.alert); }
+    else if (m.type === "alert_updated") {
+      state.alerts.set(m.alert.id, m.alert); renderAll();
+      if (bannerFor === m.alert.id && !$("banner").classList.contains("hidden")) {
+        if (m.alert.status !== "received") $("banner").classList.add("hidden"); else showBanner(m.alert);  // refresh level once analysis lands
+      }
+    }
+  };
+  ws.onclose = () => { setConn(false); setTimeout(connect, Math.min(5000, 500 * 2 ** retry++)); };
+  ws.onerror = () => ws.close();
+}
+
+// ---------- user actions ----------
+async function setStatus(id, to, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/alerts/" + encodeURIComponent(id), { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: to }) });
+    if (!r.ok) throw new Error(r.status);
+  } catch (_) { toast("Could not update the status. Try again."); if (btn) btn.disabled = false; }
+}
+$("list").addEventListener("click", (e) => { const c = e.target.closest(".card"); if (c) select(c.dataset.id); });
+$("detail").addEventListener("click", (e) => {
+  if (e.target.closest("#closeDetail")) return deselect();
+  const act = e.target.closest("[data-to]"); if (act) return setStatus(state.selected, act.dataset.to, act);
+  const cp = e.target.closest("[data-copy]");
+  if (cp) { (navigator.clipboard ? navigator.clipboard.writeText(cp.dataset.copy) : Promise.reject()).then(() => toast("Coordinates copied"), () => toast("Copy not available here")); }
+});
+$("banner").addEventListener("click", (e) => { const v = e.target.closest("[data-view]"); if (v) { select(v.dataset.view); $("banner").classList.add("hidden"); } });
+$("tabActive").onclick = () => { state.filter = "active"; renderAll(); };
+$("tabAll").onclick = () => { state.filter = "all"; renderAll(); };
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") deselect(); });
+
+renderAll();
+connect();
+</script>
+</body>
+</html>

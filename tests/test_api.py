@@ -1,0 +1,78 @@
+"""API, persistence, real-time, and static-front-end integration tests."""
+import os
+import tempfile
+
+os.environ["SOLVEX_DB"] = os.path.join(tempfile.mkdtemp(), "test.db")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from main import app  # noqa: E402
+
+ALERT = {
+    "device_id": "phone-1",
+    "lat": 36.7538,
+    "lng": 3.0588,
+    "source": "simulated",
+    "impact_g": 8.5,
+    "rollover": True,
+    "speed_before": 72,
+    "conscious": False,
+    "victims": 2,
+}
+
+
+def test_full_flow():
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as ws:
+            assert ws.receive_json()["type"] == "snapshot"
+
+            # create -> dashboard gets it live
+            r = client.post("/alerts", json=ALERT)
+            assert r.status_code == 201
+            alert_id = r.json()["id"]
+            assert r.json()["status"] == "received"
+            msg = ws.receive_json()
+            assert msg["type"] == "alert_created" and msg["alert"]["id"] == alert_id
+
+            # valid transition -> broadcast
+            r = client.patch(f"/alerts/{alert_id}", json={"status": "dispatched"})
+            assert r.status_code == 200
+            assert ws.receive_json()["type"] == "alert_updated"
+
+            # invalid transition rejected
+            r = client.patch(f"/alerts/{alert_id}", json={"status": "received"})
+            assert r.status_code == 409
+
+        # list + detail
+        assert any(a["id"] == alert_id for a in client.get("/alerts").json())
+        assert client.get(f"/alerts/{alert_id}").json()["data"]["victims"] == 2
+        assert client.get("/alerts/nope").status_code == 404
+
+
+def test_validation():
+    with TestClient(app) as client:
+        assert client.post("/alerts", json={**ALERT, "lat": 999}).status_code == 422
+        assert client.post("/alerts", json={"lat": 1}).status_code == 422
+
+
+def test_details_update_and_static():
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws") as ws:
+            ws.receive_json()  # snapshot
+            alert_id = client.post("/alerts", json=ALERT).json()["id"]
+            ws.receive_json()  # alert_created
+
+            r = client.patch(f"/alerts/{alert_id}/details", json={"conscious": True, "victims": 3})
+            assert r.status_code == 200
+            assert r.json()["data"]["conscious"] is True and r.json()["data"]["victims"] == 3
+            assert r.json()["data"]["impact_g"] == 8.5  # untouched fields survive
+            assert ws.receive_json()["type"] == "alert_updated"
+
+        assert client.patch(f"/alerts/{alert_id}/details", json={}).status_code == 422
+        assert client.patch("/alerts/nope/details", json={"victims": 2}).status_code == 404
+        assert client.get("/victim/").status_code == 200
+        assert client.get("/dashboard/").status_code == 200
+        assert client.get("/dashboard/vendor/leaflet/leaflet.js").status_code == 200
+        assert client.get("/", follow_redirects=False).status_code in (302, 307)
+        assert client.get("/docs", follow_redirects=False).status_code in (302, 307)
+        assert client.get("/api-docs").status_code == 200
