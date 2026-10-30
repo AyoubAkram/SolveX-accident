@@ -15,15 +15,18 @@ class AlertIn(BaseModel):
     timestamp: Optional[float] = None
     source: Literal["sensor", "simulated", "manual", "sms", "bystander"] = "sensor"
     impact_g: Optional[float] = Field(None, ge=0, le=500)
-    rollover: bool = False
+    rollover: Optional[bool] = None
     speed_before: Optional[float] = Field(None, ge=0, le=400)
+    speed_after: Optional[float] = Field(None, ge=0, le=400)
+    detection_confidence: Optional[float] = Field(None, ge=0, le=1)
+    detection_reason: Optional[str] = Field(None, max_length=500)
     conscious: Optional[bool] = None
     bleeding: Optional[bool] = None
     victims: int = Field(1, ge=1, le=50)
     heart_rate: Optional[int] = Field(None, ge=20, le=250)
     severity_level: Optional[Literal["red", "orange", "green"]] = None
     severity_score: Optional[int] = Field(None, ge=0, le=100)
-    severity_reason: Optional[str] = None
+    severity_reason: Optional[str] = Field(None, max_length=500)
 
 
 class StatusUpdate(BaseModel):

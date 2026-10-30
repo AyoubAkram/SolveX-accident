@@ -25,9 +25,14 @@ class AnalysisResult(TypedDict):
 
 
 def compute_severity(data: dict) -> SeverityResult:
-    """Estimate a general crash severity from the motion and speed data."""
+    """Estimate an alert severity from sensor and victim-reported data.
+
+    This is a triage aid for dispatcher review, not a medical diagnosis.
+    """
     impact_g = float(data.get("impact_g") or 0)
     speed_before = float(data.get("speed_before") or 0)
+    speed_after_value = data.get("speed_after")
+    speed_after = float(speed_after_value) if speed_after_value is not None else None
     rollover = bool(data.get("rollover"))
     victims = max(1, int(data.get("victims") or 1))
     conscious = data.get("conscious")
@@ -52,6 +57,10 @@ def compute_severity(data: dict) -> SeverityResult:
     elif speed_before >= 50:
         score += 15
         reasons.append("moderate speed")
+
+    if speed_after is not None and speed_before >= 30 and speed_before - speed_after >= 25:
+        score += 10
+        reasons.append("major speed drop after impact")
 
     if rollover:
         score += 20

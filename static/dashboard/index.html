@@ -330,9 +330,13 @@ function renderDetail() {
     <div class="grid">
       <div class="kv"><span>Impact</span><b>${d.impact_g != null ? esc(d.impact_g) + " g" : "n/a"}</b></div>
       <div class="kv"><span>Speed before</span><b>${d.speed_before != null ? Math.round(d.speed_before) + " km/h" : "n/a"}</b></div>
-      <div class="kv"><span>Rollover</span><b class="${d.rollover ? "bad" : ""}">${d.rollover ? "Yes" : "No"}</b></div>
+      <div class="kv"><span>Speed after</span><b>${d.speed_after != null ? Math.round(d.speed_after) + " km/h" : "n/a"}</b></div>
+      <div class="kv"><span>Detector confidence (uncalibrated)</span><b>${d.detection_confidence != null ? Math.round(d.detection_confidence * 100) + "%" : "n/a"}</b></div>
+      <div class="kv"><span>Rollover</span><b class="${d.rollover ? "bad" : ""}">${d.rollover == null ? "Unknown" : d.rollover ? "Yes" : "No"}</b></div>
       <div class="kv"><span>Device</span><b>${esc(d.device_id)}</b></div>
     </div>
+    ${d.detection_reason ? `<p class="muted">Sensor evidence: ${esc(d.detection_reason)}</p>` : ""}
+    <p class="muted">Severity is an automated estimate for dispatcher review, not a medical diagnosis.</p>
     <h4>Recommended hospitals</h4>
     ${hospitalsHTML(a)}
     <div class="actions">${acts}</div>`;

@@ -32,6 +32,9 @@ ALERT = {
     "impact_g": 8.5,
     "rollover": True,
     "speed_before": 72,
+    "speed_after": 0,
+    "detection_confidence": 0.95,
+    "detection_reason": "hard impact; speed dropped after impact",
     "conscious": False,
     "victims": 2,
 }
@@ -47,6 +50,11 @@ def test_full_flow():
             assert r.status_code == 201
             alert_id = r.json()["id"]
             assert r.json()["status"] == "received"
+            assert r.json()["analysis"]["severity"]["level"] == "red"
+            assert "major speed drop after impact" in r.json()["analysis"]["severity"]["reasons"]
+            assert r.json()["data"]["speed_after"] == 0
+            assert r.json()["data"]["detection_confidence"] == 0.95
+            assert r.json()["data"]["detection_reason"] == ALERT["detection_reason"]
             msg = ws.receive_json()
             assert msg["type"] == "alert_created" and msg["alert"]["id"] == alert_id
 
@@ -69,6 +77,11 @@ def test_validation():
     with TestClient(app) as client:
         assert client.post("/alerts", json={**ALERT, "lat": 999}).status_code == 422
         assert client.post("/alerts", json={"lat": 1}).status_code == 422
+        sensor_alert = {**ALERT, "source": "sensor"}
+        sensor_alert.pop("rollover")
+        response = client.post("/alerts", json=sensor_alert)
+        assert response.status_code == 201
+        assert response.json()["data"]["rollover"] is None
 
 
 def test_health_checks_mongodb():
@@ -95,11 +108,21 @@ def test_details_update_and_static():
             assert r.status_code == 200
             assert r.json()["data"]["conscious"] is True and r.json()["data"]["victims"] == 3
             assert r.json()["data"]["impact_g"] == 8.5  # untouched fields survive
+            assert r.json()["analysis"]["severity"]["score"] == 88
             assert ws.receive_json()["type"] == "alert_updated"
 
         assert client.patch(f"/alerts/{alert_id}/details", json={}).status_code == 422
         assert client.patch("/alerts/nope/details", json={"victims": 2}).status_code == 404
-        assert client.get("/victim/").status_code == 200
+        victim_page = client.get("/victim/")
+        assert victim_page.status_code == 200
+        assert 'id="sensorCard"' in victim_page.text
+        assert 'id="countdown"' in victim_page.text
+        assert "class SolveXCrashDetector" in victim_page.text
+        assert '<script src="/shared/crash-detector.js"></script>' not in victim_page.text
+        detector_page = client.get("/motion-detector/")
+        assert detector_page.status_code == 200
+        assert detector_page.text == victim_page.text
+        assert client.get("/detection/").text == victim_page.text
         assert client.get("/dashboard/").status_code == 200
         assert client.get("/dashboard/vendor/leaflet/leaflet.js").status_code == 200
         assert client.get("/", follow_redirects=False).status_code in (302, 307)

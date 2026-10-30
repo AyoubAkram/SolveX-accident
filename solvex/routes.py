@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from solvex.contracts import AlertIn, DetailsUpdate, StatusUpdate
+from solvex.analysis import compute_severity
 from solvex.realtime import hub
 from solvex.storage import (
     get_alert,
@@ -65,7 +66,15 @@ async def health():
 @router.post("/alerts", status_code=201)
 async def create_alert(payload: AlertIn):
     alert_id = uuid.uuid4().hex[:8]
-    alert = await run_in_threadpool(insert_alert, alert_id, time.time(), payload.model_dump_json())
+    alert_data = payload.model_dump(mode="json")
+    analysis = {"severity": compute_severity(alert_data), "hospitals": []}
+    alert = await run_in_threadpool(
+        insert_alert,
+        alert_id,
+        time.time(),
+        payload.model_dump_json(),
+        analysis,
+    )
     await hub.broadcast({"type": "alert_created", "alert": alert})
     return alert
 
@@ -104,7 +113,9 @@ async def update_details(alert_id: str, body: DetailsUpdate):
     changes = body.model_dump(exclude_none=True)
     if not changes:
         raise HTTPException(422, "No details provided")
-    alert = await run_in_threadpool(merge_alert_data, alert_id, changes)
+    updated_data = {**alert["data"], **changes}
+    analysis = {"severity": compute_severity(updated_data), "hospitals": []}
+    alert = await run_in_threadpool(merge_alert_data, alert_id, changes, analysis)
     if alert is None:
         raise HTTPException(404, "Alert not found")
     await hub.broadcast({"type": "alert_updated", "alert": alert})

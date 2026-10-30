@@ -67,13 +67,13 @@ def database_ready() -> bool:
     return True
 
 
-def insert_alert(alert_id: str, received_at: float, data_json: str) -> dict:
+def insert_alert(alert_id: str, received_at: float, data_json: str, analysis: dict) -> dict:
     document = {
         "id": alert_id,
         "received_at": received_at,
         "status": "received",
         "data": json.loads(data_json),
-        "analysis": {},
+        "analysis": analysis,
     }
     _alerts().insert_one(document)
     return row_to_alert(document)
@@ -96,11 +96,11 @@ def transition_status(
     return (None, existing["status"]) if existing else (None, None)
 
 
-def merge_alert_data(alert_id: str, changes: dict) -> Optional[dict]:
+def merge_alert_data(alert_id: str, changes: dict, analysis: dict) -> Optional[dict]:
     fields = {f"data.{key}": value for key, value in changes.items()}
     updated = _alerts().find_one_and_update(
         {"id": alert_id},
-        {"$set": fields},
+        {"$set": {**fields, "analysis": analysis}},
         return_document=ReturnDocument.AFTER,
     )
     return row_to_alert(updated) if updated else None

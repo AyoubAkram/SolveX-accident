@@ -66,6 +66,21 @@
     background: transparent; color: var(--text); font-size: 24px; cursor: pointer; }
   .stepper output { font-size: 28px; font-weight: 700; min-width: 40px; text-align: center; }
   .field { margin-top: 16px; }
+  .sensor-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+  .sensor-value { padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
+  .sensor-value span { display: block; color: var(--muted); font-size: 12px; }
+  .sensor-value strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+  .sensor-value meter { width: 100%; margin-top: 6px; }
+  .sensor-settings { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+  .sensor-settings label { display: block; margin-top: 10px; font-size: 13px; color: var(--muted); }
+  .sensor-settings input[type="range"] { display: block; width: 100%; margin-top: 5px; }
+  .sensor-checks { display: grid; gap: 5px; margin-top: 12px; font-size: 13px; }
+  .sensor-log { max-height: 100px; overflow: auto; margin-top: 10px; color: var(--muted); font: 11px/1.5 ui-monospace, monospace; white-space: pre-wrap; }
+  .sensor-actions { display: flex; gap: 8px; }
+  .sensor-actions .btn { flex: 1; }
+  #driveOverlay { position: fixed; inset: 0; z-index: 20; display: grid; place-content: center; gap: 18px; text-align: center; background: #070b12; }
+  #driveOverlay strong { font-size: 52px; }
+  #driveOverlay[hidden] { display: none; }
   #toast { position: fixed; left: 50%; bottom: calc(24px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%);
     background: var(--card); border: 1px solid var(--line); padding: 10px 16px; border-radius: 999px; font-size: 14px; }
 </style>
@@ -88,9 +103,50 @@
         <button data-preset="critical">Critical<small>100 km/h + rollover</small></button>
       </div>
     </div>
-    <button id="enableSensors" class="btn secondary">Enable motion detection</button>
+    <div class="card" id="sensorCard">
+      <div class="status">
+        <div class="dot gray" id="sensorDot"></div>
+        <div>
+          <strong id="sensorStatus">Automatic detection off</strong>
+          <p id="sensorHint" style="margin:2px 0 0">Enable motion access and keep this page open.</p>
+        </div>
+      </div>
+      <div class="sensor-grid">
+        <div class="sensor-value"><span>Impact now</span><strong id="impactNow">0.0 g</strong></div>
+        <div class="sensor-value"><span>Peak impact</span><strong id="impactPeak">0.0 g</strong></div>
+        <div class="sensor-value"><span>GPS speed</span><strong id="speedNow">n/a</strong></div>
+        <div class="sensor-value"><span>Screen awake</span><strong id="wakeStatus">no</strong></div>
+        <div class="sensor-value"><span>Movement</span><strong id="movementStatus">Waiting</strong><meter id="movementMeter" min="0" max="100" value="0"></meter></div>
+        <div class="sensor-value"><span>Confirmed events</span><strong id="sensorEventCount">0</strong></div>
+      </div>
+      <div class="sensor-actions">
+        <button id="enableSensors" class="btn secondary">Enable detection</button>
+        <button id="driveMode" class="btn secondary">Driving mode</button>
+      </div>
+      <div class="sensor-settings">
+        <div class="label">Detection settings</div>
+        <label>Impact candidate: <b id="impactThresholdValue">4.0</b> g
+          <input id="impactThreshold" type="range" min="1.5" max="10" step="0.5" value="4">
+        </label>
+        <label>Minimum speed before impact: <b id="minSpeedValue">30</b> km/h
+          <input id="minSpeedThreshold" type="range" min="10" max="80" step="5" value="30">
+        </label>
+        <label>Stopped speed after impact: <b id="afterSpeedValue">10</b> km/h
+          <input id="afterSpeedThreshold" type="range" min="0" max="30" step="1" value="10">
+        </label>
+        <label><input id="demoMode" type="checkbox"> Demo mode (bypass GPS confirmation)</label>
+        <p>Impact is confirmed by a GPS speed drop, demo mode, or a severe impact of 6.2 g. These prototype thresholds are not safety-certified.</p>
+      </div>
+      <div class="sensor-checks" aria-live="polite">
+        <div id="sensorCheckImpact">- Impact threshold</div>
+        <div id="sensorCheckFreefall">- No recent free-fall</div>
+        <div id="sensorCheckSpeed">- GPS speed confirmation</div>
+      </div>
+      <div class="sensor-log" id="sensorLog" role="log" aria-live="polite">Detection events will appear here.</div>
+      <button id="downloadSensorLog" class="btn secondary">Download sensor log</button>
+    </div>
     <button id="simulate" class="sos">SIMULATE<br>CRASH</button>
-    <p class="center" style="font-size:13px">The motion detector calls the same crash flow used by the simulator.</p>
+    <p class="center" style="font-size:13px">Sensor detection checks impact, recent free-fall, and GPS speed change. It is an estimate, not a medical diagnosis.</p>
   </section>
 
   <!-- COUNTDOWN -->
@@ -137,9 +193,182 @@
   </section>
 </main>
 <div id="toast" class="hidden"></div>
+<div id="driveOverlay" hidden>
+  <span>Crash detection active</span>
+  <strong id="driveSpeed">n/a</strong>
+  <span id="driveImpact">Impact 0.0 g</span>
+  <button id="exitDrive" class="btn secondary">Exit driving mode</button>
+</div>
 
 <script>
 "use strict";
+(() => {
+  class SolveXCrashDetector {
+    constructor({ onCrash, onStatus, onReading, thresholds = {} }) {
+      this.onCrash = onCrash;
+      this.onStatus = onStatus || (() => {});
+      this.onReading = onReading || (() => {});
+      this.thresholds = {
+        impactG: 4,
+        severeImpactG: 6.2,
+        minSpeedKmh: 30,
+        afterSpeedKmh: 10,
+        demoMode: false,
+        freeFallG: 0.35,
+        freeFallMs: 80,
+        freeFallWindowMs: 1500,
+        confirmDelayMs: 3000,
+        cooldownMs: 10000,
+        ...thresholds,
+      };
+      this.running = false;
+      this.latestPosition = null;
+      this.speedHistory = [];
+      this.accelerationHistory = [];
+      this.freeFallStartedAt = null;
+      this.lastFreeFallAt = -Infinity;
+      this.lastImpactAt = -Infinity;
+      this.pending = false;
+      this.confirmationTimer = null;
+      this.handleMotion = this.handleMotion.bind(this);
+    }
+
+    start() {
+      if (this.running) return;
+      this.running = true;
+      window.addEventListener("devicemotion", this.handleMotion, { passive: true });
+    }
+
+    stop() {
+      this.running = false;
+      window.removeEventListener("devicemotion", this.handleMotion);
+      clearTimeout(this.confirmationTimer);
+      this.confirmationTimer = null;
+      this.pending = false;
+    }
+
+    updatePosition(position) {
+      const now = position.timestamp || Date.now();
+      this.latestPosition = { ...position, timestamp: now };
+      if (Number.isFinite(position.speedKmh)) {
+        this.speedHistory.push({ timestamp: now, speedKmh: position.speedKmh });
+        this.speedHistory = this.speedHistory.filter((item) => now - item.timestamp <= 15000);
+      }
+    }
+
+    handleMotion(event) {
+      if (!this.running) return;
+      const gravity = event.accelerationIncludingGravity;
+      const acceleration = event.acceleration;
+      const vector = (value) =>
+        value && [value.x, value.y, value.z].every(Number.isFinite)
+          ? Math.hypot(value.x, value.y, value.z)
+          : null;
+      const gravityMagnitude = vector(gravity);
+      const accelerationMagnitude = vector(acceleration);
+      if (gravityMagnitude === null && accelerationMagnitude === null) return;
+
+      const now = Date.now();
+      const gravityG = gravityMagnitude === null ? null : gravityMagnitude / 9.81;
+      const impactG =
+        accelerationMagnitude === null
+          ? Math.max(0, gravityG - 1)
+          : accelerationMagnitude / 9.81;
+
+      if (gravityG !== null && gravityG < this.thresholds.freeFallG) {
+        if (this.freeFallStartedAt === null) this.freeFallStartedAt = now;
+      } else if (this.freeFallStartedAt !== null) {
+        if (now - this.freeFallStartedAt >= this.thresholds.freeFallMs) {
+          this.lastFreeFallAt = now;
+        }
+        this.freeFallStartedAt = null;
+      }
+
+      this.accelerationHistory.push({ timestamp: now, impactG });
+      this.accelerationHistory = this.accelerationHistory.filter(
+        (sample) => now - sample.timestamp <= 500,
+      );
+      const peakImpactG = Math.max(...this.accelerationHistory.map((sample) => sample.impactG));
+      this.onReading({
+        impactG,
+        peakImpactG,
+        gravityG,
+        activity: accelerationMagnitude ?? Math.max(0, gravityMagnitude - 9.81),
+        recentFreeFall: now - this.lastFreeFallAt < this.thresholds.freeFallWindowMs,
+      });
+
+      if (impactG < this.thresholds.impactG || this.pending) return;
+      if (now - this.lastImpactAt < this.thresholds.cooldownMs) return;
+      this.lastImpactAt = now;
+      if (now - this.lastFreeFallAt < this.thresholds.freeFallWindowMs) {
+        this.onStatus("Impact filtered: free-fall detected immediately beforehand.");
+        return;
+      }
+
+      this.pending = true;
+      const recentSpeeds = this.speedHistory
+        .filter((sample) => now - sample.timestamp <= 6000)
+        .map((sample) => sample.speedKmh);
+      const speedBefore = recentSpeeds.length ? Math.max(...recentSpeeds) : null;
+      this.onStatus(`Impact candidate ${peakImpactG.toFixed(1)} g; checking GPS speed change.`);
+      this.confirmationTimer = setTimeout(
+        () => this.confirmCrash(peakImpactG, speedBefore),
+        this.thresholds.confirmDelayMs,
+      );
+    }
+
+    confirmCrash(impactG, speedBefore) {
+      this.pending = false;
+      const now = Date.now();
+      const position = this.latestPosition;
+      const speedAfter =
+        position &&
+        now - position.timestamp <= 15000 &&
+        Number.isFinite(position.speedKmh)
+          ? position.speedKmh
+          : null;
+      const wasMoving = speedBefore >= this.thresholds.minSpeedKmh;
+      const stopped =
+        speedAfter !== null && speedAfter <= this.thresholds.afterSpeedKmh;
+      const speedDropConfirmed = speedBefore !== null && wasMoving && stopped;
+      const severeImpact = impactG >= this.thresholds.severeImpactG;
+      const demoConfirmed = this.thresholds.demoMode === true;
+
+      if (!speedDropConfirmed && !severeImpact && !demoConfirmed) {
+        this.onStatus(
+          "Impact not confirmed: no qualifying speed drop or severe impact. Keep monitoring.",
+        );
+        return;
+      }
+
+      const reasons = [`impact ${impactG.toFixed(1)} g`];
+      if (wasMoving) reasons.push(`speed before ${Math.round(speedBefore)} km/h`);
+      if (speedAfter !== null) reasons.push(`speed after ${Math.round(speedAfter)} km/h`);
+      if (speedDropConfirmed) reasons.push("vehicle speed dropped after impact");
+      if (severeImpact) reasons.push("severe impact threshold reached");
+      if (demoConfirmed && !speedDropConfirmed && !severeImpact) {
+        reasons.push("demo mode bypassed GPS confirmation");
+      }
+      this.onStatus("Crash confirmed; opening the victim countdown.");
+
+      this.onCrash({
+        source: "sensor",
+        impact_g: Number(impactG.toFixed(2)),
+        speed_before: speedBefore === null ? null : Number(speedBefore.toFixed(1)),
+        speed_after: speedAfter === null ? null : Number(speedAfter.toFixed(1)),
+        rollover: null,
+        detection_confidence: speedDropConfirmed ? 0.95 : 0.7,
+        detection_reason: reasons.join("; "),
+        lat: position?.lat ?? null,
+        lng: position?.lng ?? null,
+        accuracy: position?.accuracy ?? null,
+      });
+    }
+  }
+
+  window.SolveXCrashDetector = SolveXCrashDetector;
+})();
+
 const $ = (id) => document.getElementById(id);
 const qs = new URLSearchParams(location.search);
 const COUNTDOWN_S = Number(qs.get("countdown")) || 10;        // ?countdown=3 for quick tests
@@ -151,9 +380,15 @@ const PRESETS = {
   critical: { impact_g: 16, speed_before: 100, rollover: true  },
 };
 const SENSOR = {
-  minImpactG: 3.2,
+  impactG: 4,
   severeImpactG: 6.2,
-  minSpeedKmh: 18,
+  minSpeedKmh: 30,
+  afterSpeedKmh: 10,
+  demoMode: false,
+  freeFallG: 0.35,
+  freeFallMs: 80,
+  freeFallWindowMs: 1500,
+  confirmDelayMs: 3000,
   cooldownMs: 8000,
 };
 const STATUS_UI = {
@@ -166,6 +401,7 @@ const STATUS_UI = {
 function evaluateCrashSeverity(data) {
   const impactG = Number(data.impact_g ?? data.impactG ?? 0);
   const speedBefore = Number(data.speed_before ?? data.speedBeforeKmh ?? 0);
+  const speedAfter = Number(data.speed_after ?? data.speedAfterKmh ?? 0);
   const rollover = Boolean(data.rollover);
   const victims = Math.max(1, Number(data.victims ?? 1));
 
@@ -184,6 +420,10 @@ function evaluateCrashSeverity(data) {
     score += 25; reasons.push("high speed");
   } else if (speedBefore >= 50) {
     score += 15; reasons.push("moderate speed");
+  }
+
+  if (Number.isFinite(data.speed_after) && speedBefore >= 30 && speedBefore - speedAfter >= 25) {
+    score += 10; reasons.push("major speed drop after impact");
   }
 
   if (rollover) {
@@ -225,21 +465,55 @@ const DEVICE_ID = deviceId();
 
 // ---------- GPS: keep the latest fix cached so it is ready at crash time ----------
 let lastPos = null;
+let pending = null, tick = null, alertId = null, poll = null;
+let sensorEnabled = false;
+let wakeLock = null;
+let sensorTimeout = null;
+let sensorSampleSeenThisRun = false;
+let peakImpactG = 0;
+const sensorReadings = [];
+const crashDetector = new SolveXCrashDetector({
+  onCrash,
+  onStatus: updateDetectorStatus,
+  onReading: updateDetectorReading,
+  thresholds: SENSOR,
+});
 const gpsPill = $("gps");
 if ("geolocation" in navigator) {
   navigator.geolocation.watchPosition(
     (p) => {
-      lastPos = { lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy };
+      const speed = Number.isFinite(p.coords.speed) ? p.coords.speed * 3.6 : null;
+      lastPos = {
+        lat: p.coords.latitude,
+        lng: p.coords.longitude,
+        accuracy: p.coords.accuracy,
+        speed,
+      };
+      crashDetector.updatePosition({
+        lat: lastPos.lat,
+        lng: lastPos.lng,
+        accuracy: lastPos.accuracy,
+        speedKmh: speed,
+        timestamp: p.timestamp || Date.now(),
+      });
       gpsPill.textContent = "GPS \u00b1" + Math.round(p.coords.accuracy) + " m";
       gpsPill.className = "pill ok";
+      $("speedNow").textContent = speed === null ? "n/a" : Math.round(speed) + " km/h";
+      $("driveSpeed").textContent = speed === null ? "GPS speed unavailable" : Math.round(speed) + " km/h";
     },
     () => {
-      if (!lastPos) { gpsPill.textContent = "No GPS \u00b7 demo location"; gpsPill.className = "pill warn"; }
+      if (!lastPos) {
+        gpsPill.textContent = "No GPS \u00b7 demo location";
+        gpsPill.className = "pill warn";
+        $("speedNow").textContent = "n/a";
+        logDetectorEvent("GPS location unavailable");
+      }
     },
     { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 }
   );
 } else {
   gpsPill.textContent = "No GPS \u00b7 demo location"; gpsPill.className = "pill warn";
+  $("speedNow").textContent = "n/a";
 }
 
 // ---------- tiny UI helpers ----------
@@ -250,6 +524,74 @@ let toastTimer;
 function toast(msg) {
   const t = $("toast"); t.textContent = msg; t.classList.remove("hidden");
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add("hidden"), 2500);
+}
+function logDetectorEvent(message) {
+  const log = $("sensorLog");
+  if (!log) return;
+  const entry = `${new Date().toLocaleTimeString()}  ${message}`;
+  if (log.textContent === "Detection events will appear here.") log.textContent = "";
+  log.textContent += `${entry}\n`;
+  const lines = log.textContent.trimEnd().split("\n");
+  if (lines.length > 30) log.textContent = lines.slice(-30).join("\n") + "\n";
+  log.scrollTop = log.scrollHeight;
+}
+function updateDetectorStatus(message) {
+  $("sensorStatus").textContent = message;
+  logDetectorEvent(message);
+  if (message.includes("filtered")) {
+    $("sensorCheckFreefall").textContent = "✗ Recent free-fall; impact ignored";
+  } else if (message.includes("Impact candidate")) {
+    $("sensorCheckImpact").textContent = "✓ " + message;
+  } else if (message.includes("not confirmed")) {
+    $("sensorCheckSpeed").textContent = "✗ " + message;
+  }
+}
+function updateDetectorReading(reading) {
+  sensorSampleSeenThisRun = true;
+  if (sensorTimeout) {
+    clearTimeout(sensorTimeout);
+    sensorTimeout = null;
+  }
+  $("impactNow").textContent = reading.impactG.toFixed(1) + " g";
+  peakImpactG = Math.max(peakImpactG, reading.peakImpactG);
+  $("impactPeak").textContent = peakImpactG.toFixed(1) + " g";
+  $("driveImpact").textContent = "Impact " + reading.impactG.toFixed(1) + " g";
+  const movement = Math.min(100, Math.round(reading.activity * 2.2));
+  $("movementMeter").value = movement;
+  $("movementStatus").textContent = movement > 70 ? "Strong movement" : movement > 20 ? "Movement" : "Still";
+  $("sensorCheckImpact").textContent = reading.impactG >= crashDetector.thresholds.impactG
+    ? "✓ Impact candidate threshold reached"
+    : "- Impact candidate threshold (" + crashDetector.thresholds.impactG.toFixed(1) + " g)";
+  if (reading.recentFreeFall) {
+    $("sensorCheckFreefall").textContent = "✗ Recent free-fall detected";
+  } else if (reading.gravityG !== null) {
+    $("sensorCheckFreefall").textContent = "✓ No recent free-fall detected";
+  }
+  sensorReadings.push([
+    Date.now(),
+    reading.impactG.toFixed(3),
+    reading.peakImpactG.toFixed(3),
+    reading.gravityG === null ? "" : reading.gravityG.toFixed(3),
+    lastPos?.speed ?? "",
+  ]);
+  if (sensorReadings.length > 60000) sensorReadings.shift();
+}
+async function requestWakeLock() {
+  if (wakeLock && !wakeLock.released) return;
+  if (!("wakeLock" in navigator)) {
+    $("wakeStatus").textContent = "unsupported";
+    return;
+  }
+  try {
+    wakeLock = await navigator.wakeLock.request("screen");
+    $("wakeStatus").textContent = "yes";
+    wakeLock.addEventListener("release", () => {
+      $("wakeStatus").textContent = sensorEnabled ? "no" : "no";
+    });
+  } catch (error) {
+    $("wakeStatus").textContent = "no";
+    logDetectorEvent("Screen wake lock unavailable: " + error.message);
+  }
 }
 function setStatus(statusKey, overrideText, overrideSub) {
   const s = STATUS_UI[statusKey] || STATUS_UI.received;
@@ -267,78 +609,85 @@ $("presets").addEventListener("click", (e) => {
 });
 
 // ============================================================
-//  THE ENTRY POINT.  The simulate button calls onCrash() today;
-//  the real sensor detector will call the very same function:
-//    onCrash({ source: "sensor", impact_g, rollover, speed_before })
+//  THE ENTRY POINT.  Simulation and sensor-confirmed crashes use the same flow.
+//    onCrash({ source: "sensor", impact_g, speed_before, speed_after, ... })
 // ============================================================
-let pending = null, tick = null, alertId = null, poll = null;
-let sensorEnabled = false;
-let lastCrashTriggerAt = 0;
-
-function currentSpeedKmh() {
-  if (!lastPos) return null;
-  if (lastPos.speed != null) return lastPos.speed * 3.6;
-  return null;
-}
-
 async function startMotionDetector() {
-  if (sensorEnabled) return;
+  if (sensorEnabled) {
+    stopMotionDetector();
+    return;
+  }
+  if (!window.isSecureContext) {
+    updateDetectorStatus("Motion sensing requires HTTPS or localhost.");
+    $("sensorDot").className = "dot red";
+    return;
+  }
   if (!("DeviceMotionEvent" in window)) {
-    toast("This device does not report motion events");
+    updateDetectorStatus("This browser does not provide motion sensor events.");
+    $("sensorDot").className = "dot red";
     return;
   }
 
   try {
-    if (typeof DeviceMotionEvent.requestPermission === "function") {
-      const granted = await DeviceMotionEvent.requestPermission();
+    if (typeof window.DeviceMotionEvent.requestPermission === "function") {
+      const granted = await window.DeviceMotionEvent.requestPermission();
       if (granted !== "granted") {
-        toast("Motion permission was not granted");
+        updateDetectorStatus("Motion permission was not granted.");
+        $("sensorDot").className = "dot red";
         return;
       }
     }
-  } catch (err) {
-    toast("Motion permission unavailable");
+  } catch (error) {
+    updateDetectorStatus("Motion permission failed: " + error.message);
+    $("sensorDot").className = "dot red";
     return;
   }
 
   sensorEnabled = true;
-  window.addEventListener("devicemotion", handleMotionEvent, { passive: true });
-  toast("Motion detection active");
+  sensorSampleSeenThisRun = false;
+  peakImpactG = 0;
+  $("impactPeak").textContent = "0.0 g";
+  crashDetector.start();
+  $("enableSensors").textContent = "Stop detection";
+  $("sensorDot").className = "dot green";
+  updateDetectorStatus("Detection active. Keep this page open.");
+  requestWakeLock();
+  sensorTimeout = setTimeout(() => {
+    if (sensorEnabled && !sensorSampleSeenThisRun) {
+      updateDetectorStatus("No motion samples received. Check browser support and sensor permission.");
+      $("sensorDot").className = "dot red";
+    }
+  }, 5000);
 }
 
-function handleMotionEvent(event) {
-  const accel = event?.accelerationIncludingGravity;
-  if (!accel) return;
-
-  const g = Math.sqrt((accel.x || 0) ** 2 + (accel.y || 0) ** 2 + (accel.z || 0) ** 2) / 9.81;
-  if (g < 1.6) return;
-
-  const now = Date.now();
-  const speed = currentSpeedKmh();
-  const severeImpact = g >= SENSOR.severeImpactG;
-  const movingVehicle = speed != null && speed >= SENSOR.minSpeedKmh;
-  const likelyCrash = severeImpact || (g >= SENSOR.minImpactG && movingVehicle);
-
-  if (!likelyCrash || now - lastCrashTriggerAt < SENSOR.cooldownMs) return;
-
-  lastCrashTriggerAt = now;
-  const body = {
-    source: "sensor",
-    impact_g: Number(g.toFixed(2)),
-    speed_before: speed == null ? null : Number(speed.toFixed(0)),
-    rollover: Math.abs(accel.z || 0) > 15 || Math.abs(accel.x || 0) > 15,
-  };
-  toast("Crash detected by motion sensor");
-  onCrash(body);
+function stopMotionDetector() {
+  crashDetector.stop();
+  if (sensorTimeout) {
+    clearTimeout(sensorTimeout);
+    sensorTimeout = null;
+  }
+  sensorEnabled = false;
+  $("enableSensors").textContent = "Enable detection";
+  $("sensorDot").className = "dot gray";
+  $("wakeStatus").textContent = "no";
+  if (wakeLock) {
+    wakeLock.release();
+    wakeLock = null;
+  }
+  updateDetectorStatus("Automatic detection off.");
 }
 
 function onCrash(event) {
   if (pending) return;                       // already handling one
 
+  $("sensorEventCount").textContent = String(Number($("sensorEventCount").textContent) + 1);
   const severity = evaluateCrashSeverity(event);
   pending = { ...event, severity, severity_level: severity.level, severity_score: severity.score, severity_reason: severity.reason };
+  $("sensorCheckImpact").textContent = "✓ Confirmed impact: " + Number(event.impact_g || 0).toFixed(1) + " g";
+  $("sensorCheckSpeed").textContent = event.detection_reason || "Crash confirmation accepted.";
+  logDetectorEvent("Crash confirmed; opening victim countdown.");
 
-  $("toast").textContent = "Crash severity: " + severity.label + " (" + severity.summary + ")";
+  $("toast").textContent = "Estimated severity: " + severity.label + " (" + severity.summary + "). You can cancel if this is a false alarm.";
   $("toast").classList.remove("hidden");
   show("countdown");
   if (navigator.vibrate) navigator.vibrate([300, 150, 300, 150, 600]);
@@ -360,12 +709,17 @@ function cancelCountdown() {
 }
 
 async function sendAlert() {
-  const e = pending, pos = lastPos || DEMO_POS;
+  const e = pending, pos = e.lat != null && e.lng != null
+    ? { lat: e.lat, lng: e.lng, accuracy: e.accuracy }
+    : lastPos || DEMO_POS;
   const severity = e.severity || evaluateCrashSeverity(e);
   const body = {
     device_id: DEVICE_ID, lat: pos.lat, lng: pos.lng, accuracy: pos.accuracy,
     timestamp: Date.now(), source: e.source || "simulated",
-    impact_g: e.impact_g, rollover: !!e.rollover, speed_before: e.speed_before, victims: 1,
+    impact_g: e.impact_g, rollover: e.rollover ?? null, speed_before: e.speed_before, victims: 1,
+    speed_after: e.speed_after,
+    detection_confidence: e.detection_confidence,
+    detection_reason: e.detection_reason,
     severity_level: severity.level,
     severity_score: severity.score,
     severity_reason: severity.reason,
@@ -378,7 +732,15 @@ async function sendAlert() {
   for (let attempt = 1; ; attempt++) {
     try {
       const r = await fetch("/alerts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-      if (r.ok) { const a = await r.json(); alertId = a.id; setStatus(a.status); startPolling(); return; }
+      if (r.ok) {
+        const a = await r.json();
+        alertId = a.id;
+        const result = a.analysis?.severity;
+        const severityLabel = result ? `${result.level.toUpperCase()} (${result.score}/100)` : `${severity.label} (${severity.score}/100)`;
+        setStatus(a.status, `Alert received · estimated severity ${severityLabel}`, "This automated estimate is not a diagnosis; dispatcher review is required.");
+        startPolling();
+        return;
+      }
       if (r.status < 500) { setStatus("received", "Alert rejected", "The server refused the data (" + r.status + ")."); return; }
     } catch (_) { /* network error: fall through to retry */ }
     setStatus("received", "No connection", "Retrying... (attempt " + attempt + ")");
@@ -425,6 +787,43 @@ $("sendDetails").onclick = async () => {
 
 // ---------- wiring ----------
 $("enableSensors").onclick = startMotionDetector;
+$("impactThreshold").addEventListener("input", (event) => {
+  const value = Number(event.target.value);
+  crashDetector.thresholds.impactG = value;
+  $("impactThresholdValue").textContent = value.toFixed(1);
+  $("sensorCheckImpact").textContent = "- Impact candidate threshold (" + value.toFixed(1) + " g)";
+});
+$("minSpeedThreshold").addEventListener("input", (event) => {
+  const value = Number(event.target.value);
+  crashDetector.thresholds.minSpeedKmh = value;
+  $("minSpeedValue").textContent = String(value);
+});
+$("afterSpeedThreshold").addEventListener("input", (event) => {
+  const value = Number(event.target.value);
+  crashDetector.thresholds.afterSpeedKmh = value;
+  $("afterSpeedValue").textContent = String(value);
+});
+$("demoMode").addEventListener("change", (event) => {
+  crashDetector.thresholds.demoMode = event.target.checked;
+  logDetectorEvent(event.target.checked ? "Demo mode enabled; GPS speed confirmation is bypassed." : "Demo mode disabled.");
+});
+$("driveMode").onclick = () => { $("driveOverlay").hidden = false; };
+$("exitDrive").onclick = () => { $("driveOverlay").hidden = true; };
+$("downloadSensorLog").onclick = () => {
+  if (!sensorReadings.length) return toast("No sensor samples recorded yet.");
+  const csv = [
+    "timestamp_ms,impact_g,peak_500ms_g,gravity_g,gps_speed_kmh",
+    ...sensorReadings.map((row) => row.join(",")),
+  ].join("\n");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  link.download = "solvex-sensor-log.csv";
+  link.click();
+  URL.revokeObjectURL(link.href);
+};
+document.addEventListener("visibilitychange", () => {
+  if (sensorEnabled && document.visibilityState === "visible") requestWakeLock();
+});
 $("simulate").onclick = () => onCrash({ source: "simulated", ...PRESETS[preset] });
 $("ok").onclick = cancelCountdown;
 $("sendnow").onclick = () => { clearInterval(tick); sendAlert(); };
@@ -435,6 +834,7 @@ $("reset").onclick = () => {
   for (const b of document.querySelectorAll("#detailsCard .seg button")) b.classList.remove("on");
   show("idle");
 };
+
 </script>
 </body>
 </html>

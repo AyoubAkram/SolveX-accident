@@ -50,6 +50,17 @@ def create_app() -> FastAPI:
     )
     app.include_router(router)
     app.mount("/victim", StaticFiles(directory=STATIC_DIR / "victim", html=True), name="victim")
+    app.mount("/shared", StaticFiles(directory=STATIC_DIR / "shared"), name="shared")
+    app.mount(
+        "/motion-detector",
+        StaticFiles(directory=STATIC_DIR / "victim", html=True),
+        name="motion-detector",
+    )
+    app.mount(
+        "/detection",
+        StaticFiles(directory=STATIC_DIR / "victim", html=True),
+        name="detection",
+    )
     app.mount(
         "/dashboard",
         StaticFiles(directory=STATIC_DIR / "dashboard", html=True),

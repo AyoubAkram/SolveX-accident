@@ -1,10 +1,10 @@
 # SolveX
 
 SolveX is an early prototype for sending vehicle-crash alerts from a phone to a
-dispatcher dashboard. This repository is a collaboration-ready skeleton: the
-API, MongoDB storage, WebSocket updates, victim page, dashboard, and demo data
-are connected. Device authentication, rate limiting, deduplication, production
-crash detection, and real severity/hospital recommendations are not implemented.
+dispatcher dashboard. This repository connects the API, MongoDB storage,
+victim page, dashboard, and a browser-based sensor detector. Device
+authentication, rate limiting, deduplication, production-grade crash
+detection, and operational hospital recommendations are not implemented.
 
 ## Run locally on Windows
 
@@ -35,6 +35,7 @@ Keep the server terminal open. Open these URLs:
 
 - Dispatcher dashboard: <http://127.0.0.1:8000/dashboard/>
 - Victim app: <http://127.0.0.1:8000/victim/?countdown=3>
+- Unified victim and crash detector: <http://127.0.0.1:8000/victim/>
 - API reference: <http://127.0.0.1:8000/api-docs>
 - Health check: <http://127.0.0.1:8000/health>
 
@@ -63,8 +64,8 @@ Run the test suite with:
 |---|---|---|
 | 1. Backend and security lead | `main.py`, `solvex/application.py`, `solvex/routes.py`, `solvex/contracts.py`, `solvex/storage.py`, `solvex/realtime.py`, `requirements.txt`, deployment | API request/response shapes and route behavior |
 | 2. Dispatcher dashboard | `static/dashboard/` (including the vendored Leaflet files) | API response fields, status values, and WebSocket event names |
-| 3. Severity and hospital engine | `solvex/analysis.py`, future `data/hospitals.json`, future `tests/test_analysis.py` | Analysis result shape and thresholds with backend before wiring into alert creation |
-| 4. Detection and victim app | `static/victim/`, `detection/` | Use the existing `onCrash(...)` entry point and coordinate alert payload/SMS format with backend |
+| 3. Severity and hospital engine | `solvex/analysis.py`, future `data/hospitals.json`, future `tests/test_analysis.py` | Coordinate severity thresholds with backend; verify hospital data before operational use |
+| 4. Detection and victim app | `static/victim/` | Coordinate detector payload/SMS format with backend |
 | 5. Demo, pitch, and QA | `seed_demo.py`, `tests/`, future `docs/demo/` | Synthetic demo data only; test end-to-end flows against the shared API |
 
 ### Code layout
@@ -77,11 +78,10 @@ solvex/
   contracts.py             Pydantic request validation and shared API models
   storage.py               MongoDB connection and alert persistence
   realtime.py              WebSocket client hub and broadcasts
-  analysis.py              Shared type contract for future analysis implementation
+  analysis.py              Prototype severity scoring and hospital recommendation helpers
 static/
   dashboard/               Dispatcher UI and local Leaflet assets
-  victim/                  Phone/simulator UI
-detection/                 Detection/offline/SMS work guidance
+  victim/                  Unified phone, simulator, sensor detector, and countdown
 tests/
   test_api.py              API, WebSocket, and front-end integration tests
 seed_demo.py               Inserts synthetic alerts for dashboard development
@@ -94,20 +94,37 @@ modules without touching each other's work.
 
 ## How an alert travels through the code
 
-1. The victim page collects location and crash details. Its **Simulate crash**
-   button calls `onCrash(...)`; the page sends a JSON request to `POST /alerts`.
+1. `/victim/` is the unified page; `/motion-detector/` and `/detection/` are
+   compatibility aliases to that same page. It combines the victim
+   alert/countdown flow with detector controls,
+   live sensor readings, GPS speed, configurable impact/speed thresholds,
+   demo mode, driving mode, and CSV sensor logging. A confirmed sensor event
+   uses the victim countdown and sends to `POST /alerts`. A 4 g impact is a
+   candidate; it must also have a qualifying speed drop, be in Demo mode, or
+   reach the 6.2 g severe-impact fallback.
 2. FastAPI routes the request to `solvex/routes.py`. `AlertIn` in
    `solvex/contracts.py` validates fields such as latitude, longitude, and
    victim count. Invalid input gets a `422` response.
 3. The route creates an ID and asks `solvex/storage.py` to store the alert in
-   MongoDB. A stored alert contains its status, input data, and an `analysis`
-   object. Analysis is currently empty for live alerts.
+   MongoDB. `compute_severity()` estimates a score using impact, speed change,
+   rollover, victim count, and any reported consciousness or bleeding details.
 4. `solvex/realtime.py` broadcasts `alert_created` over `/ws`. The dashboard
    receives it and adds the alert to the list and map. When the dispatcher
    changes status, `PATCH /alerts/{id}` validates the transition, saves it, and
    broadcasts `alert_updated`.
 5. Follow-up victim details use `PATCH /alerts/{id}/details`; the updated
-   alert is saved and broadcast in the same way.
+   alert and severity estimate are saved and broadcast in the same way.
+
+The score and sensor confidence are uncalibrated prototype estimates, not a
+medical diagnosis or proof that a crash occurred. The sensor detector requests
+permission and requires a secure browser context (HTTPS or localhost). If GPS
+speed is unavailable, the detector can only confirm at its severe-impact
+threshold; the alert records that lower confidence. The phone must keep the
+unified victim page open while monitoring for browser motion events. Once it
+confirms a crash, the countdown appears on the same page; keep it open until
+the alert is sent or cancelled. Browser motion data does not currently determine
+rollover, so that value is reported as unknown for sensor alerts rather than as
+a confirmed “no rollover.”
 
 `solvex/application.py` assembles these pieces, initializes the MongoDB
 connection at startup, and serves both front ends from the same origin.
@@ -119,10 +136,9 @@ connection at startup, and serves both front ends from the same origin.
 - The existing alert payload is defined by `AlertIn`. Add or change fields in
   `solvex/contracts.py`, then coordinate the change with both front-end owners.
 - WebSocket messages use `snapshot`, `alert_created`, and `alert_updated`.
-- The analysis result shape is typed in `solvex/analysis.py`: a severity
-  (`score`, `level`, `reasons`) and a list of hospital recommendations. The
-  functions and actual data are deliberately left for the analysis owner;
-  agree on thresholds and verified hospital data before connecting them.
+- `solvex/analysis.py` computes a basic prototype severity estimate
+  (`score`, `level`, `reasons`). Hospital recommendations remain unimplemented
+  in live alert flow; agree on verified data before connecting them.
 - Do not use the demo hospital records as real recommendations.
 - Run `python -m pytest -q` (or the Windows command above) before sharing
   changes. Add focused tests alongside new behavior.
