@@ -10,6 +10,7 @@ from pymongo import MongoClient  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from main import app  # noqa: E402
+from solvex.analysis import compute_severity  # noqa: E402
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -73,6 +74,14 @@ def test_validation():
 def test_health_checks_mongodb():
     with TestClient(app) as client:
         assert client.get("/health").json() == {"ok": True}
+
+
+def test_severity_estimation_from_motion_data():
+    result = compute_severity({"impact_g": 9.5, "speed_before": 82, "rollover": True, "victims": 2})
+
+    assert result["score"] >= 50
+    assert result["level"] == "red"
+    assert "impact" in " ".join(result["reasons"]).lower()
 
 
 def test_details_update_and_static():

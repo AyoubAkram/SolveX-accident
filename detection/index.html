@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crash detector – test bench</title>
+<style>
+  :root { --bg:#f6f5f1; --fg:#1d1d1b; --card:#fff; --line:#d9d6cc; --ok:#1f7a4d; --bad:#b3261e; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#16181a; --fg:#ececea; --card:#202325; --line:#3a3e41; --ok:#5fd39a; --bad:#ff8a80; } }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--fg); font:16px/1.45 system-ui, sans-serif; max-width:560px; margin-inline:auto; }
+  h1 { font-size:1.3rem; margin:0 0 12px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; margin-bottom:12px; }
+  button { font:inherit; padding:12px 14px; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--fg); margin:4px 4px 4px 0; }
+  button.main { background:var(--fg); color:var(--bg); border-color:var(--fg); }
+  button:focus-visible, input:focus-visible { outline:3px solid #3b82f6; outline-offset:2px; }
+  .big { font-size:2.4rem; font-weight:700; font-variant-numeric:tabular-nums; }
+  .row { display:flex; justify-content:space-between; gap:8px; }
+  label { display:block; margin-top:10px; }
+  input[type=range] { width:100%; }
+  input[type=text] { width:100%; padding:10px; font:inherit; border-radius:8px; border:1px solid var(--line); background:var(--bg); color:var(--fg); }
+  #state { font-weight:700; }
+  #log { height:140px; overflow:auto; font:12px/1.4 ui-monospace, monospace; white-space:pre-wrap; }
+  .alert { border-color:var(--bad); }
+  #drive { position:fixed; inset:0; z-index:10; background:#000; color:#e8e8e8; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:24px; }
+  #drive[hidden] { display:none; }
+  #drive .big { font-size:3rem; }
+  #drive button { background:#000; color:#e8e8e8; border-color:#555; margin-top:32px; }
+</style>
+</head>
+<body>
+<h1>Crash detector – test bench</h1>
+
+<section>
+  <button class="main" id="start">Start sensors</button>
+  <button id="sim">Simulate crash</button>
+  <button id="driveBtn">Driving mode</button>
+  <div class="row"><span>State</span><span id="state">stopped</span></div>
+  <div class="row"><span>Screen kept awake</span><span id="wake">no</span></div>
+  <div class="row"><span>Force now</span><span class="big" id="g">0.0 g</span></div>
+  <div class="row"><span>Speed (GPS)</span><span id="spd">– km/h</span></div>
+  <div class="row"><span>Peak force (last 5 s)</span><span id="peak">0.0 g</span></div>
+</section>
+
+<section id="countdown" hidden class="alert">
+  <strong>Possible crash detected.</strong>
+  <div class="big" id="count">10</div>
+  <button class="main" id="ok">I'm OK – cancel</button>
+</section>
+
+<section>
+  <strong>Why it was flagged (or not)</strong>
+  <div id="c1">– 1. Hard impact</div>
+  <div id="c2">– 2. Not a dropped phone</div>
+  <div id="c3">– 3. Was driving before</div>
+  <div id="c4">– 4. Vehicle stopped after</div>
+  <div style="font-size:.85rem;opacity:.75;margin-top:6px">An alert needs all four ✓.</div>
+</section>
+
+<section>
+  <strong>Tuning</strong>
+  <label>Impact threshold: <b id="vImpact">4.0</b> g
+    <input type="range" id="impact" min="1.5" max="10" step="0.5" value="4"></label>
+  <label>Min speed before impact: <b id="vSpeed">30</b> km/h
+    <input type="range" id="minSpeed" min="10" max="80" step="5" value="30"></label>
+  <label>Speed must fall below: <b id="vAfter">10</b> km/h
+    <input type="range" id="afterSpeed" min="0" max="30" step="1" value="10"></label>
+  <label><input type="checkbox" id="demo"> Demo mode (ignore GPS speed check)</label>
+</section>
+
+<section>
+  <strong>Offline / SMS fallback</strong>
+  <label>Dispatcher phone number
+    <input type="text" id="phone" value="+213" inputmode="tel"></label>
+  <button id="smsBtn">Open SMS with alert text</button>
+</section>
+
+<section>
+  <strong>Data log</strong>
+  <div><button id="csv">Download CSV</button><button id="clear">Clear</button> <span id="rows">0 rows</span></div>
+  <div id="log"></div>
+</section>
+
+<div id="drive" hidden>
+  <div>Crash monitoring active</div>
+  <div class="big" id="driveSpd">– km/h</div>
+  <div id="driveState">watching</div>
+  <button id="driveExit">Exit driving mode</button>
+</div>
+
+<script>
+// ============ SETTINGS (read from the sliders) ============
+const $ = id => document.getElementById(id);
+const cfg = () => ({
+  impactG: +$('impact').value,
+  minSpeedKmh: +$('minSpeed').value,
+  afterSpeedKmh: +$('afterSpeed').value,
+  demo: $('demo').checked,
+  freeFallG: 0.35,      // below this = phone in the air
+  freeFallMs: 80,       // ...for at least this long
+  freeFallWindowMs: 1500, // a free-fall this recently before the hit = dropped phone, ignore
+  confirmDelayMs: 3000  // wait after impact to see if the vehicle really stopped
+});
+for (const [id, out] of [['impact','vImpact'],['minSpeed','vSpeed'],['afterSpeed','vAfter']])
+  $(id).addEventListener('input', () => $(out).textContent = $(id).value);
+
+// ============ STATE ============
+let running = false, lastGps = { speedKmh: null, lat: null, lon: null, t: 0 };
+let speedHistory = [];   // {t, kmh}
+let gHistory = [];       // {t, g}
+let freeFallStart = null, lastFreeFallEnd = 0, lastImpactAt = 0;
+let pending = false, countdownTimer = null;
+const rows = [];         // CSV rows
+const MAX_ROWS = 60000;
+
+function log(msg) {
+  const el = $('log'); el.textContent += new Date().toLocaleTimeString() + '  ' + msg + '\n'; el.scrollTop = el.scrollHeight;
+}
+function setState(s) { $('state').textContent = s; $('driveState').textContent = s; }
+
+// ============ KEEP SCREEN AWAKE + DRIVING MODE ============
+let wakeLock = null;
+async function keepAwake() {
+  try {
+    if ('wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      $('wake').textContent = 'yes';
+      wakeLock.addEventListener('release', () => $('wake').textContent = 'no');
+    } else { $('wake').textContent = 'not supported'; log('Wake Lock not supported: turn off auto-lock in phone settings'); }
+  } catch (e) { $('wake').textContent = 'no'; log('Wake Lock: ' + e.message); }
+}
+// The browser drops the lock when you leave the page; take it back when you return.
+document.addEventListener('visibilitychange', () => { if (running && document.visibilityState === 'visible') keepAwake(); });
+function enterDriving() { if (!running) { log('Press Start sensors first'); return; } $('drive').hidden = false; }
+function exitDriving() { $('drive').hidden = true; }
+$('driveBtn').onclick = enterDriving;
+$('driveExit').onclick = exitDriving;
+
+// ============ CHECKS PANEL ============
+const CHECK_NAMES = { c1:'1. Hard impact', c2:'2. Not a dropped phone', c3:'3. Was driving before', c4:'4. Vehicle stopped after' };
+function check(id, ok, text) { $(id).textContent = (ok ? '✓ ' : '✗ ') + text; }
+function resetChecks() { for (const id in CHECK_NAMES) $(id).textContent = '– ' + CHECK_NAMES[id]; }
+
+// ============ THE CALL YOUR TEAM ALREADY HAS ============
+// Replace this stub with the real onCrash() from the main app (or call it from here).
+function onCrash(data) {
+  log('onCrash() called: ' + JSON.stringify(data));
+  setState('ALERT SENT');
+}
+
+// ============ SENSORS ============
+async function start() {
+  if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+    const r = await DeviceMotionEvent.requestPermission();   // iPhone needs this
+    if (r !== 'granted') { log('Motion permission refused'); return; }
+  }
+  window.addEventListener('devicemotion', onMotion);
+  if ('geolocation' in navigator) {
+    navigator.geolocation.watchPosition(p => {
+      const kmh = p.coords.speed == null ? null : p.coords.speed * 3.6;
+      lastGps = { speedKmh: kmh, lat: p.coords.latitude, lon: p.coords.longitude, t: Date.now() };
+      if (kmh != null) { speedHistory.push({ t: Date.now(), kmh }); speedHistory = speedHistory.filter(s => Date.now() - s.t < 15000); }
+      $('spd').textContent = kmh == null ? '– km/h' : kmh.toFixed(0) + ' km/h';
+      $('driveSpd').textContent = $('spd').textContent;
+    }, e => log('GPS: ' + e.message), { enableHighAccuracy: true, maximumAge: 0 });
+  } else log('No GPS on this device');
+  running = true; setState('watching'); $('start').disabled = true; log('Sensors started');
+  keepAwake();
+}
+
+function onMotion(e) {
+  const a = e.accelerationIncludingGravity; if (!a) return;
+  const now = Date.now();
+  const g = Math.sqrt((a.x||0)**2 + (a.y||0)**2 + (a.z||0)**2) / 9.81;
+  $('g').textContent = g.toFixed(1) + ' g';
+  gHistory.push({ t: now, g }); gHistory = gHistory.filter(s => now - s.t < 5000);
+  $('peak').textContent = Math.max(...gHistory.map(s => s.g)).toFixed(1) + ' g';
+  if (rows.length < MAX_ROWS) {
+    rows.push([now, (a.x||0).toFixed(2), (a.y||0).toFixed(2), (a.z||0).toFixed(2), g.toFixed(3),
+      lastGps.speedKmh == null ? '' : lastGps.speedKmh.toFixed(1), '']);
+    if (rows.length % 50 === 0) $('rows').textContent = rows.length + ' rows';
+  }
+  detect(now, g);
+}
+
+// ============ FUSION: impact + speed drop + free-fall filter ============
+function detect(now, g) {
+  const c = cfg();
+  // 1) free-fall tracking
+  if (g < c.freeFallG) { if (freeFallStart === null) freeFallStart = now; }
+  else if (freeFallStart !== null) {
+    if (now - freeFallStart >= c.freeFallMs) lastFreeFallEnd = now;
+    freeFallStart = null;
+  }
+  // 2) impact?
+  if (g >= c.impactG && !pending && now - lastImpactAt > 10000) {
+    lastImpactAt = now; resetChecks();
+    check('c1', true, 'Hard impact: ' + g.toFixed(1) + ' g (limit ' + c.impactG + ' g)');
+    if (now - lastFreeFallEnd < c.freeFallWindowMs) {
+      check('c2', false, 'Phone was in free-fall just before: it was dropped');
+      mark('FILTERED: free-fall before hit (dropped phone)'); return;
+    }
+    check('c2', true, 'No free-fall before the hit');
+    mark('IMPACT ' + g.toFixed(1) + ' g – waiting ' + c.confirmDelayMs/1000 + ' s');
+    pending = true; setState('impact – checking speed');
+    const speedBefore = Math.max(0, ...speedHistory.filter(s => now - s.t < 6000).map(s => s.kmh));
+    setTimeout(() => confirmCrash(speedBefore, g), c.confirmDelayMs);
+  }
+}
+
+function confirmCrash(speedBefore, peakG) {
+  const c = cfg(); pending = false;
+  const speedNow = lastGps.speedKmh == null ? 0 : lastGps.speedKmh;
+  const wasDriving = speedBefore >= c.minSpeedKmh;
+  const stopped = speedNow <= c.afterSpeedKmh;
+  const demoNote = c.demo ? ' (demo mode: not required)' : '';
+  check('c3', wasDriving, 'Speed before: ' + speedBefore.toFixed(0) + ' km/h (needs ' + c.minSpeedKmh + '+)' + demoNote);
+  check('c4', stopped, 'Speed now: ' + speedNow.toFixed(0) + ' km/h (needs ' + c.afterSpeedKmh + ' or less)' + demoNote);
+  if (c.demo || (wasDriving && stopped)) {
+    mark('CONFIRMED (before ' + speedBefore.toFixed(0) + ', now ' + speedNow.toFixed(0) + ' km/h)');
+    startCountdown({ peakG: +peakG.toFixed(1), speedBeforeKmh: Math.round(speedBefore), speedAfterKmh: Math.round(speedNow) });
+  } else {
+    mark('REJECTED: no real speed drop (before ' + speedBefore.toFixed(0) + ', now ' + speedNow.toFixed(0) + ')');
+    setState('watching');
+  }
+}
+
+function startCountdown(details) {
+  exitDriving(); window.scrollTo(0, 0);
+  let n = 10; $('countdown').hidden = false; $('count').textContent = n; setState('countdown');
+  countdownTimer = setInterval(() => {
+    n--; $('count').textContent = n;
+    if (n <= 0) { clearInterval(countdownTimer); $('countdown').hidden = true; sendAlert(details); }
+  }, 1000);
+}
+$('ok').onclick = () => { clearInterval(countdownTimer); $('countdown').hidden = true; mark('CANCELLED by user'); setState('watching'); };
+
+function sendAlert(details) {
+  const data = { ts: new Date().toISOString(), lat: lastGps.lat, lon: lastGps.lon, ...details };
+  onCrash(data);
+  // Fallback: if there is no internet, the SMS button builds the text for you.
+  if (!navigator.onLine) { log('Offline – opening SMS'); openSms(data); }
+}
+
+// ============ SMS COMPOSE (offline mode) ============
+function smsText(d) {
+  // Keep this format identical to what role 1's SMS parser expects. Ask them!
+  return `CRASH|${d.lat ?? ''}|${d.lon ?? ''}|g=${d.peakG ?? ''}|v=${d.speedBeforeKmh ?? ''}|${new Date().toISOString().slice(11,19)}`;
+}
+function openSms(d) {
+  location.href = 'sms:' + $('phone').value.replace(/\s/g,'') + '?body=' + encodeURIComponent(smsText(d));
+}
+$('smsBtn').onclick = () => openSms({ lat: lastGps.lat, lon: lastGps.lon, peakG: 0, speedBeforeKmh: 0 });
+
+// ============ CSV LOGGER ============
+function mark(label) { log(label); if (rows.length) rows[rows.length-1][6] = label; }
+$('csv').onclick = () => {
+  const head = 'time_ms,ax,ay,az,g,speed_kmh,event\n';
+  const blob = new Blob([head + rows.map(r => r.join(',')).join('\n')], { type: 'text/csv' });
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+  a.download = 'sensor_log_' + Date.now() + '.csv'; a.click();
+};
+$('clear').onclick = () => { rows.length = 0; $('rows').textContent = '0 rows'; $('log').textContent = ''; };
+
+// ============ BUTTONS ============
+$('start').onclick = start;
+$('sim').onclick = () => {   // runs the same pipeline without moving: fake high-g sample
+  mark('SIMULATED crash'); lastImpactAt = 0; pending = false; lastFreeFallEnd = 0;
+  const prev = $('demo').checked; $('demo').checked = true;
+  detect(Date.now(), cfg().impactG + 1);
+  setTimeout(() => { $('demo').checked = prev; }, cfg().confirmDelayMs + 200);
+};
+</script>
+</body>
+</html>

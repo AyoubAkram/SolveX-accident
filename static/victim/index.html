@@ -163,6 +163,56 @@ const STATUS_UI = {
   closed:     { dot: "gray",  text: "Alert closed",         sub: "" },
 };
 
+function evaluateCrashSeverity(data) {
+  const impactG = Number(data.impact_g ?? data.impactG ?? 0);
+  const speedBefore = Number(data.speed_before ?? data.speedBeforeKmh ?? 0);
+  const rollover = Boolean(data.rollover);
+  const victims = Math.max(1, Number(data.victims ?? 1));
+
+  let score = 0;
+  const reasons = [];
+
+  if (impactG >= 10) {
+    score += 45; reasons.push("very high impact");
+  } else if (impactG >= 6) {
+    score += 28; reasons.push("high impact");
+  } else if (impactG >= 3) {
+    score += 14; reasons.push("moderate impact");
+  }
+
+  if (speedBefore >= 80) {
+    score += 25; reasons.push("high speed");
+  } else if (speedBefore >= 50) {
+    score += 15; reasons.push("moderate speed");
+  }
+
+  if (rollover) {
+    score += 20; reasons.push("rollover");
+  }
+
+  if (victims > 1) {
+    score += Math.min(15, (victims - 1) * 8); reasons.push("multiple victims");
+  }
+
+  let level = "green";
+  let label = "Minor";
+
+  if (score >= 70) {
+    level = "red"; label = "Severe";
+  } else if (score >= 35) {
+    level = "orange"; label = "Moderate";
+  }
+
+  const summary = reasons.length ? reasons.join(" + ") : "low-risk pattern";
+  return {
+    score: Math.min(score, 100),
+    level,
+    label,
+    summary,
+    reason: summary
+  };
+}
+
 // ---------- device id ----------
 function deviceId() {
   try {
@@ -284,8 +334,12 @@ function handleMotionEvent(event) {
 
 function onCrash(event) {
   if (pending) return;                       // already handling one
-  pending = event;
-  $("toast").classList.add("hidden");
+
+  const severity = evaluateCrashSeverity(event);
+  pending = { ...event, severity, severity_level: severity.level, severity_score: severity.score, severity_reason: severity.reason };
+
+  $("toast").textContent = "Crash severity: " + severity.label + " (" + severity.summary + ")";
+  $("toast").classList.remove("hidden");
   show("countdown");
   if (navigator.vibrate) navigator.vibrate([300, 150, 300, 150, 600]);
   const total = COUNTDOWN_S * 1000, end = Date.now() + total;
@@ -307,10 +361,14 @@ function cancelCountdown() {
 
 async function sendAlert() {
   const e = pending, pos = lastPos || DEMO_POS;
+  const severity = e.severity || evaluateCrashSeverity(e);
   const body = {
     device_id: DEVICE_ID, lat: pos.lat, lng: pos.lng, accuracy: pos.accuracy,
     timestamp: Date.now(), source: e.source || "simulated",
     impact_g: e.impact_g, rollover: !!e.rollover, speed_before: e.speed_before, victims: 1,
+    severity_level: severity.level,
+    severity_score: severity.score,
+    severity_reason: severity.reason,
   };
   show("sent");
   $("detailsCard").classList.remove("hidden");

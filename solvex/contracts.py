@@ -21,6 +21,9 @@ class AlertIn(BaseModel):
     bleeding: Optional[bool] = None
     victims: int = Field(1, ge=1, le=50)
     heart_rate: Optional[int] = Field(None, ge=20, le=250)
+    severity_level: Optional[Literal["red", "orange", "green"]] = None
+    severity_score: Optional[int] = Field(None, ge=0, le=100)
+    severity_reason: Optional[str] = None
 
 
 class StatusUpdate(BaseModel):

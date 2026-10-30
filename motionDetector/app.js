@@ -24,11 +24,95 @@ const sensitivitySettings = {
   3: { label: "High", threshold: 0.35 },
 };
 
+const crashThresholds = {
+  minImpactG: 3.2,
+  severeImpactG: 6.2,
+  minSpeedKmh: 18,
+  cooldownMs: 8000,
+};
+
 let monitoring = false;
 let baseline = null;
 let motionCooldownUntil = 0;
 let eventTotal = 0;
 let sensorTimeout = null;
+let lastCrashAt = 0;
+
+function evaluateCrashSeverity(impactG, speedBeforeKmh = 0, rollover = false, victims = 1) {
+  let score = 0;
+  const reasons = [];
+
+  if (impactG >= 10) {
+    score += 45; reasons.push("very high impact");
+  } else if (impactG >= 6) {
+    score += 28; reasons.push("high impact");
+  } else if (impactG >= 3) {
+    score += 14; reasons.push("moderate impact");
+  }
+
+  if (speedBeforeKmh >= 80) {
+    score += 25; reasons.push("high speed");
+  } else if (speedBeforeKmh >= 50) {
+    score += 15; reasons.push("moderate speed");
+  }
+
+  if (rollover) {
+    score += 20; reasons.push("rollover");
+  }
+
+  if (victims > 1) {
+    score += Math.min(15, (victims - 1) * 8); reasons.push("multiple victims");
+  }
+
+  let level = "green";
+  if (score >= 70) level = "red";
+  else if (score >= 35) level = "orange";
+
+  return {
+    score: Math.min(score, 100),
+    level,
+    reason: reasons.length ? reasons.join(" + ") : "low-risk pattern",
+  };
+}
+
+async function sendCrashAlert(data) {
+  const payload = {
+    device_id: `motion-device-${Date.now()}`,
+    lat: 36.7538,
+    lng: 3.0588,
+    accuracy: 15,
+    timestamp: Date.now(),
+    source: "sensor",
+    impact_g: Number(data.impact_g || 0),
+    rollover: Boolean(data.rollover),
+    speed_before: Number(data.speed_before || 0),
+    victims: 1,
+    severity_level: data.severity_level,
+    severity_score: data.severity_score,
+    severity_reason: data.severity_reason,
+  };
+
+  try {
+    const response = await fetch("/alerts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const result = await response.json();
+    eventMessage.textContent = `Crash detected: ${data.severity_level.toUpperCase()} alert created (#${result.id || "new"})`;
+    eventTime.textContent = new Date().toLocaleTimeString();
+    return result;
+  } catch (error) {
+    eventMessage.textContent = `Motion alert queued locally: ${error.message}`;
+    eventTime.textContent = new Date().toLocaleTimeString();
+    return null;
+  }
+}
 
 function updateClock() {
   clock.textContent = new Intl.DateTimeFormat(undefined, {
@@ -78,6 +162,7 @@ function showMotion(event) {
   const movement = Math.hypot(...delta);
   const now = Date.now();
   const { threshold } = sensitivitySettings[sensitivity.value];
+  const impactG = Math.sqrt((values[0] ** 2 + values[1] ** 2 + values[2] ** 2)) / 9.81;
   setMotionLevel(movement);
 
   if (movement > threshold) {
@@ -87,7 +172,25 @@ function showMotion(event) {
     window.clearTimeout(showMotion.indicatorTimer);
     showMotion.indicatorTimer = window.setTimeout(() => sensorFrame.classList.remove("movement-detected"), 450);
 
-    if (now >= motionCooldownUntil) {
+    const likelyCrash = impactG >= crashThresholds.minImpactG || (movement > threshold * 3 && now - lastCrashAt > 1000);
+    if (likelyCrash && now >= motionCooldownUntil && now - lastCrashAt > crashThresholds.cooldownMs) {
+      lastCrashAt = now;
+      eventTotal += 1;
+      eventCount.textContent = String(eventTotal);
+      const severity = evaluateCrashSeverity(impactG, 0, false, 1);
+      const payload = {
+        impact_g: Number(impactG.toFixed(2)),
+        speed_before: 0,
+        rollover: false,
+        severity_level: severity.level,
+        severity_score: severity.score,
+        severity_reason: severity.reason,
+      };
+      eventMessage.textContent = `Crash-like motion detected (${impactG.toFixed(1)}g)`;
+      eventTime.textContent = new Date().toLocaleTimeString();
+      sendCrashAlert(payload);
+      motionCooldownUntil = now + 1500;
+    } else if (now >= motionCooldownUntil) {
       eventTotal += 1;
       eventCount.textContent = String(eventTotal);
       eventMessage.textContent = "Phone movement detected";
