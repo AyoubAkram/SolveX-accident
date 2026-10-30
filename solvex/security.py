@@ -8,9 +8,9 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Annotated, Iterable, Mapping
+from typing import Iterable, Mapping
 
-from fastapi import Header, HTTPException, Request
+from fastapi import HTTPException, Request
 
 from solvex import storage
 
@@ -33,7 +33,7 @@ class Principal:
 
 
 def load_client_keys() -> dict[str, Principal]:
-    raw = os.environ.get("SOLVEX_CLIENT_KEYS", "{}")
+    raw = os.environ.get("SOLVEX_CLIENT_KEYS") or "{}"
     try:
         configured = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -216,23 +216,9 @@ async def authenticate_request(request: Request, allowed_roles: Iterable[str]) -
 def require_role(*roles: str):
     async def dependency(
         request: Request,
-        _key_id: Annotated[
-            str | None,
-            Header(alias="X-SolveX-Key-Id", description="Required: configured client key ID."),
-        ] = None,
-        _timestamp: Annotated[
-            str | None,
-            Header(alias="X-SolveX-Timestamp", description="Required: Unix timestamp in seconds."),
-        ] = None,
-        _nonce: Annotated[
-            str | None,
-            Header(alias="X-SolveX-Nonce", description="Required: fresh random URL-safe nonce."),
-        ] = None,
-        _signature: Annotated[
-            str | None,
-            Header(alias="X-SolveX-Signature", description="Required: hex HMAC-SHA256 signature."),
-        ] = None,
-    ) -> Principal:
+    ) -> Principal | None:
+        if not load_client_keys():
+            return None
         return await authenticate_request(request, roles)
 
     return dependency

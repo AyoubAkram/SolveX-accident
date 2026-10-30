@@ -87,6 +87,7 @@ const schemas = {
     properties: {
       _id: { bsonType: "objectId" },
       id: { bsonType: "string", minLength: 1, maxLength: 64 },
+      idempotency_key: { bsonType: "string", minLength: 1, maxLength: 128 },
       received_at: { bsonType: ["double", "int", "long"] },
       status: { enum: STATUS },
       data: {
@@ -285,6 +286,10 @@ for (const index of db.alerts.getIndexes()) {
   }
 }
 db.alerts.createIndex({ id: 1 }, { unique: true, name: "api_alert_id_unique" }); // API alert ID
+db.alerts.createIndex(
+  { idempotency_key: 1 },
+  { unique: true, sparse: true, name: "api_alert_idempotency_unique" },
+);
 db.alerts.createIndex(
   { status: 1, received_at: -1 },
   { name: "api_alert_status_received" },

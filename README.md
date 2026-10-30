@@ -2,9 +2,9 @@
 
 SolveX is an early prototype for sending vehicle-crash alerts from a phone to a
 dispatcher dashboard. This repository connects the API, MongoDB storage,
-victim page, dashboard, and a browser-based sensor detector. Device
-authentication, rate limiting, deduplication, production-grade crash
-detection, and operational hospital recommendations are not implemented.
+victim page, dashboard, and a browser-based sensor detector. It is an
+experimental prototype, not a certified crash detector or an emergency
+dispatch service.
 
 ## Run locally on Windows
 
@@ -28,8 +28,10 @@ The initializer also upserts the 20 hospital records in `db/init.js` by name,
 so rerunning it does not create duplicates. Their coordinates and capability
 labels were supplied for this project and are explicitly marked
 `verification_status: "unverified"`. Confirm them with authoritative sources
-before using them for operational decisions; the application does not yet
-automatically recommend hospitals from this collection.
+before using them for operational decisions. Hospital recommendations include
+only records marked `verification_status: "verified"`.
+All seeded records are currently unverified, so the correct live result is an
+empty recommendation list until a trusted operator verifies records.
 
 Keep the server terminal open. Open these URLs:
 
@@ -126,9 +128,85 @@ the alert is sent or cancelled. Browser motion data does not currently determine
 rollover, so that value is reported as unknown for sensor alerts rather than as
 a confirmed “no rollover.”
 
+The victim detector currently uses a fast, experimental profile: 2.5 g
+candidate impact, 4.5 g severe impact, 15 km/h minimum speed drop, 500 ms
+confirmation, and a 3-second cancel countdown. These thresholds have not been
+validated across phones, mounts, or driving conditions and can cause false
+alarms or miss crashes. Do not rely on this prototype for emergency response.
+
 `solvex/application.py` assembles these pieces, initializes the MongoDB
 connection at startup, and serves both front ends from the same origin.
 `main.py` only exports that app for Uvicorn.
+
+### Connecting a Cloudflare-hosted static page to the API
+
+A `workers.dev` static page does not run this Python/FastAPI application. The
+reported `404` for `POST /alerts` means the request reached the static site
+host, but that host has no `/alerts` API route. Deploy the FastAPI app and
+MongoDB separately, then set `window.SOLVEX_API_BASE_URL` in
+`static/shared/api-config.js` to the FastAPI HTTPS origin (for example
+`https://api.example.com`) and redeploy the complete `static/` directory,
+including `shared/api-config.js`. Leave the setting empty for local
+same-origin development.
+
+On the API host, set `SOLVEX_ALLOWED_ORIGINS` to the exact origin, such as
+`https://YOUR-WORKER.workers.dev`. Do not configure `SOLVEX_CLIENT_KEYS` for the
+static browser clients: they cannot safely sign requests because a secret in
+browser code is public. Production use needs an authenticated trusted proxy or
+an appropriate user/device authentication flow. Do not put an unauthenticated
+API on the public internet.
+
+## Security configuration and deployment limits
+
+Without `SOLVEX_CLIENT_KEYS`, mutation authentication is disabled and the
+server logs a warning. This is for local development only. Set
+`SOLVEX_ALLOWED_ORIGINS` to a comma-separated list of trusted origins instead
+of `*` before deployment. `SOLVEX_CLIENT_KEYS` is a JSON object mapping client
+IDs to unique random secrets (at least 32 bytes, encoded as hex) and roles:
+
+```text
+SOLVEX_CLIENT_KEYS={"phone-1":{"secret":"<64-or-more-hex-characters>","role":"device"},"operator-1":{"secret":"<64-or-more-hex-characters>","role":"operator"}}
+```
+
+Never put these secrets in browser JavaScript or commit real keys. Configured
+keys strictly authenticate `POST /alerts` as `device` or `gateway`,
+`PATCH /alerts/{id}/details` as `device`, `gateway`, or `operator`, and
+`PATCH /alerts/{id}` as `operator`. The static victim and dashboard pages do
+not implement HMAC signing, so configuring keys requires a trusted backend or
+client-auth integration before those pages can submit mutations.
+Read endpoints and `/ws` are not authenticated, and the WebSocket has no
+connection limit; do not expose this service publicly.
+
+Requests use HMAC-SHA256 over the uppercase method, request path (including
+query string), Unix timestamp, nonce, `Idempotency-Key` value, and SHA-256
+digest of the exact request body, joined by newlines. Headers are
+`X-SolveX-Key-Id`, `X-SolveX-Timestamp`, `X-SolveX-Nonce`, and
+`X-SolveX-Signature`. Signature age and per-role request limits can be set with
+`SOLVEX_SIGNATURE_MAX_AGE_SECONDS` and `SOLVEX_{DEVICE,OPERATOR,GATEWAY}_RATE_LIMIT_PER_MINUTE`.
+Rate limits and replay nonces are held in process memory; they are not shared
+across multiple workers or restarts. Device-alert deduplication is also
+single-process for its check-and-insert operation. Do not treat these MVP
+controls as production-grade abuse prevention.
+
+The API persists idempotency keys and returns the original alert for an
+identical retry; reusing a key with a different payload returns `409`.
+Otherwise, a device that submits another alert within 30 seconds receives
+`409`. These safeguards help with client retries but are not a substitute for
+operational alert validation.
+
+Hospital recommendations query MongoDB's geospatial index and exclude every
+record not marked verified. The straight-line distance and estimated travel
+time are not road-routing estimates. Confirm hospital information and verify
+it through an authoritative process before any operational use.
+
+`solvex/sms.py` can parse SMS-formatted alert text, but no HTTP/SMS ingress,
+provider integration, or delivery guarantee is configured. Hosting only the
+static front end on Cloudflare Workers (`workers.dev`) does not host this
+Python/FastAPI API; the API and MongoDB need separate compatible hosting.
+This project is not monitored, safety-certified, or suitable for real
+emergency calls. Keep it on localhost until authentication, deployment,
+monitoring, data verification, and emergency-response procedures are
+independently reviewed.
 
 ## Shared contracts and safe collaboration
 
@@ -137,9 +215,11 @@ connection at startup, and serves both front ends from the same origin.
   `solvex/contracts.py`, then coordinate the change with both front-end owners.
 - WebSocket messages use `snapshot`, `alert_created`, and `alert_updated`.
 - `solvex/analysis.py` computes a basic prototype severity estimate
-  (`score`, `level`, `reasons`). Hospital recommendations remain unimplemented
-  in live alert flow; agree on verified data before connecting them.
-- Do not use the demo hospital records as real recommendations.
+  (`score`, `level`, `reasons`). Hospital recommendations query only nearby
+  records marked verified; currently the seeded records are all unverified.
+  - `GET /hospitals` lists every database hospital on the dashboard map. Unverified
+    locations are shown with a separate marker and must not be used as
+    operational recommendations.
 - Run `python -m pytest -q` (or the Windows command above) before sharing
   changes. Add focused tests alongside new behavior.
 - `seed_demo.py` edits the local database and inserts fake alerts. Do not run
@@ -149,10 +229,12 @@ connection at startup, and serves both front ends from the same origin.
 
 - `POST /alerts` — create an alert and broadcast it.
 - `GET /alerts` and `GET /alerts/{id}` — list or read alerts.
+- `GET /hospitals` — list all hospital map locations and verification status.
 - `PATCH /alerts/{id}` — update status.
 - `PATCH /alerts/{id}/details` — merge follow-up victim details.
 - `WS /ws` — initial snapshot, then live alert events.
 - `GET /health` — health check.
+- `GET /openapi.json` — OpenAPI schema.
 
 The app now writes new alerts to MongoDB. It does not import, copy, or delete
 existing records from `alerts.db`; the SQLite file is left untouched. If you
@@ -162,12 +244,7 @@ SQLite database.
 
 ## Security and phone testing
 
-This prototype currently has no device authentication, request signing, rate
-limiting, or alert deduplication. Do not expose it to the public internet or
-use it for real emergency dispatch. The backend/security owner should add and
-test those controls before any public deployment.
-
-Phone GPS access generally requires HTTPS. Once the backend has appropriate
-access controls, a development tunnel can expose a local server; do not share
-a public tunnel to this unauthenticated prototype. Use the HTTPS tunnel URL
-with `/victim/` on the phone.
+Phone GPS access generally requires HTTPS. Do not expose this prototype through
+a public tunnel or use it for real emergency dispatch. See
+[Security configuration and deployment limits](#security-configuration-and-deployment-limits)
+before configuring a trusted development environment.

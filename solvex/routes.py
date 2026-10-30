@@ -1,19 +1,22 @@
 """HTTP and WebSocket routes for the SolveX API."""
 
+import logging
 import time
 import uuid
 
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, WebSocket, WebSocketDisconnect
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from solvex.contracts import AlertIn, DetailsUpdate, StatusUpdate
-from solvex.analysis import compute_severity
+from solvex.analysis import compute_severity, recommend_hospitals
 from solvex.realtime import hub
+from solvex.security import require_role
 from solvex.storage import (
+    create_alert as persist_alert,
     get_alert,
-    insert_alert,
+    list_hospitals,
     list_alerts,
     merge_alert_data,
     transition_status,
@@ -21,6 +24,7 @@ from solvex.storage import (
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 ALLOWED_NEXT = {
     "received": {"dispatched", "closed"},
@@ -63,18 +67,49 @@ async def health():
     return {"ok": True}
 
 
-@router.post("/alerts", status_code=201)
-async def create_alert(payload: AlertIn):
+@router.post(
+    "/alerts",
+    status_code=201,
+    dependencies=[Depends(require_role("device", "gateway"))],
+)
+async def create_alert(
+    payload: AlertIn,
+    response: Response,
+    idempotency_key: str | None = Header(
+        default=None, alias="Idempotency-Key", min_length=1, max_length=128
+    ),
+):
     alert_id = uuid.uuid4().hex[:8]
     alert_data = payload.model_dump(mode="json")
-    analysis = {"severity": compute_severity(alert_data), "hospitals": []}
-    alert = await run_in_threadpool(
-        insert_alert,
+    analysis = {
+        "severity": compute_severity(alert_data),
+        "hospitals": await run_in_threadpool(recommend_hospitals, alert_data),
+    }
+    result, alert = await run_in_threadpool(
+        persist_alert,
         alert_id,
         time.time(),
         payload.model_dump_json(),
         analysis,
+        idempotency_key,
     )
+    if result == "idempotent":
+        response.status_code = 200
+        return alert
+    if result == "idempotency_conflict":
+        raise HTTPException(
+            409,
+            detail={"code": "idempotency_key_reused", "message": "This key was already used for a different alert."},
+        )
+    if result == "duplicate_device":
+        raise HTTPException(
+            409,
+            detail={
+                "code": "recent_device_alert",
+                "message": "This device already sent an alert in the last 30 seconds.",
+                "alert_id": alert["id"],
+            },
+        )
     await hub.broadcast({"type": "alert_created", "alert": alert})
     return alert
 
@@ -82,6 +117,11 @@ async def create_alert(payload: AlertIn):
 @router.get("/alerts")
 async def alerts():
     return await run_in_threadpool(list_alerts)
+
+
+@router.get("/hospitals")
+async def hospitals():
+    return await run_in_threadpool(list_hospitals)
 
 
 @router.get("/alerts/{alert_id}")
@@ -92,7 +132,10 @@ async def alert_detail(alert_id: str):
     return alert
 
 
-@router.patch("/alerts/{alert_id}")
+@router.patch(
+    "/alerts/{alert_id}",
+    dependencies=[Depends(require_role("operator"))],
+)
 async def update_status(alert_id: str, body: StatusUpdate):
     alert, current_status = await run_in_threadpool(
         transition_status, alert_id, body.status, ALLOWED_NEXT
@@ -105,7 +148,10 @@ async def update_status(alert_id: str, body: StatusUpdate):
     return alert
 
 
-@router.patch("/alerts/{alert_id}/details")
+@router.patch(
+    "/alerts/{alert_id}/details",
+    dependencies=[Depends(require_role("device", "gateway", "operator"))],
+)
 async def update_details(alert_id: str, body: DetailsUpdate):
     alert = await run_in_threadpool(get_alert, alert_id)
     if not alert:
@@ -114,7 +160,10 @@ async def update_details(alert_id: str, body: DetailsUpdate):
     if not changes:
         raise HTTPException(422, "No details provided")
     updated_data = {**alert["data"], **changes}
-    analysis = {"severity": compute_severity(updated_data), "hospitals": []}
+    analysis = {
+        "severity": compute_severity(updated_data),
+        "hospitals": await run_in_threadpool(recommend_hospitals, updated_data),
+    }
     alert = await run_in_threadpool(merge_alert_data, alert_id, changes, analysis)
     if alert is None:
         raise HTTPException(404, "Alert not found")
@@ -124,11 +173,18 @@ async def update_details(alert_id: str, body: DetailsUpdate):
 
 @router.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
-    await hub.connect(ws)
     try:
+        await hub.connect(ws)
         snapshot = await run_in_threadpool(list_alerts)
         await ws.send_json({"type": "snapshot", "alerts": snapshot})
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
         hub.disconnect(ws)
+    except Exception:
+        logger.exception("Unexpected WebSocket failure")
+        hub.disconnect(ws)
+        try:
+            await ws.close(code=1011, reason="Unexpected server error")
+        except Exception:
+            logger.debug("WebSocket was already closed after an unexpected failure")

@@ -1,5 +1,7 @@
 """API, persistence, real-time, and static-front-end integration tests."""
+import json
 import os
+import time
 import uuid
 
 TEST_DB_NAME = f"solvex_test_{uuid.uuid4().hex}"
@@ -11,6 +13,8 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from main import app  # noqa: E402
 from solvex.analysis import compute_severity  # noqa: E402
+from solvex.security import create_signature  # noqa: E402
+from solvex.storage import claim_nonce, hit_rate_limit  # noqa: E402
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -22,6 +26,14 @@ def isolate_mongodb_test_database():
     finally:
         mongo.drop_database(TEST_DB_NAME)
         mongo.close()
+
+
+@pytest.fixture(autouse=True)
+def clear_test_alerts(isolate_mongodb_test_database):
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    mongo[TEST_DB_NAME]["alerts"].delete_many({})
+    yield
+    mongo.close()
 
 
 ALERT = {
@@ -43,7 +55,7 @@ ALERT = {
 def test_full_flow():
     with TestClient(app) as client:
         with client.websocket_connect("/ws") as ws:
-            assert ws.receive_json()["type"] == "snapshot"
+            assert ws.receive_json() == {"type": "snapshot", "alerts": []}
 
             # create -> dashboard gets it live
             r = client.post("/alerts", json=ALERT)
@@ -71,6 +83,7 @@ def test_full_flow():
         assert any(a["id"] == alert_id for a in client.get("/alerts").json())
         assert client.get(f"/alerts/{alert_id}").json()["data"]["victims"] == 2
         assert client.get("/alerts/nope").status_code == 404
+        assert client.get("/openapi.json").status_code == 200
 
 
 def test_validation():
@@ -82,6 +95,171 @@ def test_validation():
         response = client.post("/alerts", json=sensor_alert)
         assert response.status_code == 201
         assert response.json()["data"]["rollover"] is None
+
+
+def test_idempotency_and_recent_device_deduplication():
+    with TestClient(app) as client:
+        key = f"alert-{uuid.uuid4().hex}"
+        first = client.post("/alerts", json=ALERT, headers={"Idempotency-Key": key})
+        assert first.status_code == 201
+
+        repeated = client.post("/alerts", json=ALERT, headers={"Idempotency-Key": key})
+        assert repeated.status_code == 200
+        assert repeated.json()["id"] == first.json()["id"]
+
+        changed = client.post(
+            "/alerts",
+            json={**ALERT, "victims": 3},
+            headers={"Idempotency-Key": key},
+        )
+        assert changed.status_code == 409
+        assert changed.json()["detail"]["code"] == "idempotency_key_reused"
+
+        duplicate = client.post("/alerts", json=ALERT)
+        assert duplicate.status_code == 409
+        assert duplicate.json()["detail"]["code"] == "recent_device_alert"
+
+
+def test_hospital_recommendations_exclude_unverified_records():
+    with TestClient(app) as client:
+        mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+        hospitals = mongo[TEST_DB_NAME]["hospitals"]
+        record_id = hospitals.insert_one(
+            {
+                "name": "Unverified test hospital",
+                "location": {"type": "Point", "coordinates": [3.0588, 36.7538]},
+                "capabilities": ["trauma"],
+                "verification_status": "unverified",
+            }
+        ).inserted_id
+        try:
+            response = client.post("/alerts", json=ALERT)
+            assert response.status_code == 201
+            assert response.json()["analysis"]["hospitals"] == []
+
+            hospitals.update_one({"_id": record_id}, {"$set": {"verification_status": "verified"}})
+            verified_alert = client.post(
+                "/alerts",
+                json={**ALERT, "device_id": f"verified-{uuid.uuid4().hex}"},
+            )
+            recommendations = verified_alert.json()["analysis"]["hospitals"]
+            assert verified_alert.status_code == 201
+            assert len(recommendations) == 1
+            assert recommendations[0]["name"] == "Unverified test hospital"
+            assert recommendations[0]["verification_status"] == "verified"
+        finally:
+            hospitals.delete_one({"_id": record_id})
+            mongo.close()
+
+
+def test_hospitals_endpoint_returns_all_locations_and_verification_status():
+    with TestClient(app) as client:
+        mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+        hospitals = mongo[TEST_DB_NAME]["hospitals"]
+        hospitals.insert_many(
+            [
+                {
+                    "name": "Unverified map hospital",
+                    "location": {"type": "Point", "coordinates": [3.1, 36.7]},
+                    "capabilities": ["trauma"],
+                    "verification_status": "unverified",
+                },
+                {
+                    "name": "Verified map hospital",
+                    "location": {"type": "Point", "coordinates": [4.1, 35.7]},
+                    "capabilities": ["emergency"],
+                    "verification_status": "verified",
+                },
+            ]
+        )
+        try:
+            response = client.get("/hospitals")
+            assert response.status_code == 200
+            result = response.json()
+            assert [hospital["name"] for hospital in result] == [
+                "Unverified map hospital",
+                "Verified map hospital",
+            ]
+            assert result[0]["lat"] == 36.7 and result[0]["lng"] == 3.1
+            assert result[0]["verification_status"] == "unverified"
+            assert result[1]["verification_status"] == "verified"
+
+            dashboard = client.get("/dashboard/").text
+            assert 'id="hospitalCount"' in dashboard
+            assert 'apiUrl("/hospitals")' in dashboard
+            assert "Hospital (unverified)" in dashboard
+        finally:
+            hospitals.delete_many({"name": {"$in": ["Unverified map hospital", "Verified map hospital"]}})
+            mongo.close()
+
+
+def test_rate_limit_and_nonce_claiming():
+    bucket = f"test:{uuid.uuid4().hex}"
+    assert hit_rate_limit(bucket, limit=2, window_seconds=60) == 0
+    assert hit_rate_limit(bucket, limit=2, window_seconds=60) == 0
+    assert hit_rate_limit(bucket, limit=2, window_seconds=60) >= 1
+
+    nonce = uuid.uuid4().hex
+    assert claim_nonce("test-client", nonce, time.time() + 60)
+    assert not claim_nonce("test-client", nonce, time.time() + 60)
+    expired_nonce = uuid.uuid4().hex
+    assert claim_nonce("test-client", expired_nonce, time.time() - 1)
+    assert claim_nonce("test-client", expired_nonce, time.time() + 60)
+
+
+def test_signed_mutation_requires_auth_when_keys_are_configured(monkeypatch):
+    secret = bytes.fromhex("ab" * 32)
+    monkeypatch.setenv(
+        "SOLVEX_CLIENT_KEYS",
+        json.dumps({"test-device": {"secret": secret.hex(), "role": "device"}}),
+    )
+    with TestClient(app) as client:
+        assert client.post("/alerts", json=ALERT).status_code == 401
+
+        body = json.dumps(ALERT, separators=(",", ":")).encode()
+        timestamp = str(int(time.time()))
+        nonce = uuid.uuid4().hex + "abcd"
+        idempotency_key = f"signed-{uuid.uuid4().hex}"
+        signature = create_signature(
+            secret,
+            "POST",
+            "/alerts",
+            timestamp,
+            nonce,
+            idempotency_key,
+            body,
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "Idempotency-Key": idempotency_key,
+            "X-SolveX-Key-Id": "test-device",
+            "X-SolveX-Timestamp": timestamp,
+            "X-SolveX-Nonce": nonce,
+            "X-SolveX-Signature": signature,
+        }
+        accepted = client.post("/alerts", content=body, headers=headers)
+        assert accepted.status_code == 201
+        assert client.post("/alerts", content=body, headers=headers).status_code == 409
+
+        expired_timestamp = str(int(time.time()) - 301)
+        expired_nonce = uuid.uuid4().hex + "abcd"
+        expired_headers = {
+            **headers,
+            "X-SolveX-Timestamp": expired_timestamp,
+            "X-SolveX-Nonce": expired_nonce,
+            "X-SolveX-Signature": create_signature(
+                secret,
+                "POST",
+                "/alerts",
+                expired_timestamp,
+                expired_nonce,
+                idempotency_key,
+                body,
+            ),
+        }
+        expired = client.post("/alerts", content=body, headers=expired_headers)
+        assert expired.status_code == 401
+        assert expired.json()["detail"]["code"] == "expired_request"
 
 
 def test_health_checks_mongodb():
@@ -99,6 +277,7 @@ def test_severity_estimation_from_motion_data():
 
 def test_details_update_and_static():
     with TestClient(app) as client:
+        assert client.get("/alerts").json() == []
         with client.websocket_connect("/ws") as ws:
             ws.receive_json()  # snapshot
             alert_id = client.post("/alerts", json=ALERT).json()["id"]
@@ -115,16 +294,46 @@ def test_details_update_and_static():
         assert client.patch("/alerts/nope/details", json={"victims": 2}).status_code == 404
         victim_page = client.get("/victim/")
         assert victim_page.status_code == 200
+        assert '<script src="/shared/api-config.js"></script>' in victim_page.text
+        assert "This site returned 404 for" in victim_page.text
+        assert "No alert was sent." in victim_page.text
+        assert 'apiUrl("/alerts")' in victim_page.text
         assert 'id="sensorCard"' in victim_page.text
         assert 'id="countdown"' in victim_page.text
         assert "class SolveXCrashDetector" in victim_page.text
+        assert "confirmDelayMs: 500" in victim_page.text
+        assert "severeImpactG: 4.5" in victim_page.text
+        assert "minSpeedDropKmh: 15" in victim_page.text
+        assert "Number(qs.get(\"countdown\")) || 3" in victim_page.text
+        assert "Expect more false alarms." in victim_page.text
+        assert 'id="simulate"' not in victim_page.text
+        assert 'id="demoMode"' not in victim_page.text
+        assert "DEMO_POS" not in victim_page.text
         assert '<script src="/shared/crash-detector.js"></script>' not in victim_page.text
         detector_page = client.get("/motion-detector/")
         assert detector_page.status_code == 200
         assert detector_page.text == victim_page.text
         assert client.get("/detection/").text == victim_page.text
         assert client.get("/dashboard/").status_code == 200
+        dashboard_page = client.get("/dashboard/").text
+        assert '<script src="/shared/api-config.js"></script>' in dashboard_page
+        assert 'apiUrl("/hospitals")' in dashboard_page
+        assert 'new URL("/ws", API_BASE_URL || location.origin)' in dashboard_page
+        assert client.get("/shared/api-config.js").status_code == 200
         assert client.get("/dashboard/vendor/leaflet/leaflet.js").status_code == 200
         assert client.get("/", follow_redirects=False).status_code in (302, 307)
         assert client.get("/docs", follow_redirects=False).status_code in (302, 307)
         assert client.get("/api-docs").status_code == 200
+
+
+def test_complete_status_transition_sequence():
+    with TestClient(app) as client:
+        alert_id = client.post("/alerts", json=ALERT).json()["id"]
+        for status in ("dispatched", "arrived", "closed"):
+            response = client.patch(f"/alerts/{alert_id}", json={"status": status})
+            assert response.status_code == 200
+            assert response.json()["status"] == status
+        for invalid_status in ("received", "dispatched", "arrived", "closed"):
+            assert client.patch(
+                f"/alerts/{alert_id}", json={"status": invalid_status}
+            ).status_code == 409

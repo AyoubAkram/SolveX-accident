@@ -94,6 +94,10 @@
   .hk { width: 26px; height: 26px; border-radius: 8px; background: #2b4f8f; color: #fff; font-weight: 800; display: grid;
     place-items: center; border: 2px solid #fff; box-shadow: 0 2px 8px rgba(0,0,0,.5); }
   .hk.best { background: #1e6bff; box-shadow: 0 0 0 5px rgba(76,154,255,.35); }
+  .hospital-pin { width: 26px; height: 26px; display: grid; place-items: center; border: 2px solid #fff; border-radius: 7px;
+    color: #fff; font-size: 15px; font-weight: 800; box-shadow: 0 2px 8px rgba(0,0,0,.65); }
+  .hospital-pin.verified { background: #16835d; }
+  .hospital-pin.unverified { background: #59657b; }
   @media (prefers-reduced-motion: reduce) { .mk.received::after, .card.fresh { animation: none; } }
 
   /* ---------- detail panel ---------- */
@@ -148,6 +152,7 @@
       <div class="stat"><b id="sNew">0</b><span>Unhandled</span></div>
     </div>
     <div class="spacer"></div>
+    <span id="hospitalCount" class="pill">Loading hospitals...</span>
     <button id="soundBtn" class="pill">Sound off</button>
     <span id="conn" class="pill down">Connecting...</span>
     <span id="clock"></span>
@@ -168,6 +173,7 @@
       <span><i style="background:var(--orange)"></i>Serious</span>
       <span><i style="background:var(--green)"></i>Minor</span>
       <span><i style="background:var(--gray)"></i>Pending</span>
+      <span><i style="background:#59657b"></i>Hospital (unverified)</span>
     </div>
     <section id="detail" class="hidden"></section>
   </div>
@@ -176,8 +182,11 @@
 <div id="toast" class="hidden"></div>
 
 <script src="vendor/leaflet/leaflet.js"></script>
+<script src="/shared/api-config.js"></script>
 <script>
 "use strict";
+const API_BASE_URL = (window.SOLVEX_API_BASE_URL || "").trim().replace(/\/+$/, "");
+const apiUrl = (path) => API_BASE_URL + path;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -191,7 +200,7 @@ const ACTIONS = {
   closed: [],
 };
 
-const state = { alerts: new Map(), selected: null, filter: "active", sound: false, fresh: new Set(), firstSnapshot: true };
+const state = { alerts: new Map(), hospitals: [], selected: null, filter: "active", sound: false, fresh: new Set(), firstSnapshot: true, hospitalsLoaded: false, initialMapFitDone: false };
 
 // ---------- helpers ----------
 const levelOf = (a) => { const l = a.analysis && a.analysis.severity && a.analysis.severity.level; return RANK[l] !== undefined && l !== "pending" ? l : "pending"; };
@@ -212,6 +221,7 @@ const map = L.map("map").setView([36.7538, 3.0588], 11);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "&copy; OpenStreetMap contributors" }).addTo(map);
 const markers = new Map();
 const hospLayer = L.layerGroup().addTo(map);
+const recommendationLayer = L.layerGroup().addTo(map);
 
 function iconFor(a) {
   const cls = ["mk", levelOf(a), a.status, a.id === state.selected ? "sel" : ""].join(" ");
@@ -234,16 +244,71 @@ function renderMarkers(list) {
   for (const [id, m] of markers) if (!keep.has(id)) { map.removeLayer(m); markers.delete(id); }
 }
 
-function renderHospitals() {
+function renderHospitalMarkers() {
   hospLayer.clearLayers();
+  for (const hospital of state.hospitals) {
+    if (!okLL(hospital)) continue;
+    const verification = hospital.verification_status === "verified" ? "verified" : "unverified";
+    const icon = L.divIcon({
+      className: "",
+      html: `<div class="hospital-pin ${verification}">H</div>`,
+      iconSize: [26, 26],
+      iconAnchor: [13, 13],
+    });
+    const capabilities = hospital.capabilities.length
+      ? `<br>${hospital.capabilities.map(esc).join(", ")}`
+      : "";
+    L.marker([hospital.lat, hospital.lng], { icon, zIndexOffset: 200 })
+      .bindPopup(`<strong>${esc(hospital.name)}</strong><br>${esc(verification)}${capabilities}`)
+      .bindTooltip(esc(hospital.name))
+      .addTo(hospLayer);
+  }
+}
+
+function fitInitialMap() {
+  if (state.firstSnapshot || !state.hospitalsLoaded || state.initialMapFitDone) return;
+  state.initialMapFitDone = true;
+  const points = [
+    ...state.hospitals.filter(okLL).map((hospital) => [hospital.lat, hospital.lng]),
+    ...[...state.alerts.values()]
+      .filter((alert) => alert.status !== "closed")
+      .map((alert) => [alert.data.lat, alert.data.lng]),
+  ];
+  if (points.length) map.fitBounds(L.latLngBounds(points), { padding: [45, 45], maxZoom: 7 });
+}
+
+async function loadHospitalMarkers() {
+  const status = $("hospitalCount");
+  try {
+    const response = await fetch(apiUrl("/hospitals"));
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const hospitals = await response.json();
+    if (!Array.isArray(hospitals)) throw new Error("Invalid hospital response");
+    state.hospitals = hospitals;
+    renderHospitalMarkers();
+    const unverifiedCount = hospitals.filter((hospital) => hospital.verification_status !== "verified").length;
+    status.textContent = `${hospitals.length} hospitals · ${unverifiedCount} unverified`;
+    status.className = "pill";
+    state.hospitalsLoaded = true;
+    fitInitialMap();
+  } catch (error) {
+    console.error("Could not load hospital locations:", error);
+    status.textContent = "Hospital locations unavailable";
+    status.className = "pill down";
+    toast("Could not load hospital locations from the database.");
+  }
+}
+
+function renderHospitals() {
+  recommendationLayer.clearLayers();
   const a = state.alerts.get(state.selected);
   if (!a) return;
-  const hs = hospitalsOf(a).filter(okLL).slice(0, 3);
+  const hs = hospitalsOf(a).filter((h) => h.verification_status === "verified" && okLL(h)).slice(0, 3);
   hs.forEach((h, i) => {
     L.marker([h.lat, h.lng], { icon: L.divIcon({ className: "", html: `<div class="hk ${i === 0 ? "best" : ""}">H</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }), zIndexOffset: 300 })
-      .bindTooltip(esc(h.name)).addTo(hospLayer);
+      .bindTooltip(esc(h.name)).addTo(recommendationLayer);
   });
-  if (hs[0]) L.polyline([[a.data.lat, a.data.lng], [hs[0].lat, hs[0].lng]], { color: "#4c9aff", weight: 3, dashArray: "6 8" }).addTo(hospLayer);
+  if (hs[0]) L.polyline([[a.data.lat, a.data.lng], [hs[0].lat, hs[0].lng]], { color: "#4c9aff", weight: 3, dashArray: "6 8" }).addTo(recommendationLayer);
 }
 
 // ---------- list ----------
@@ -292,13 +357,22 @@ function renderStats() {
 
 // ---------- detail panel ----------
 function hospitalsHTML(a) {
-  const hs = hospitalsOf(a).slice(0, 3);
-  if (!hs.length) return `<div class="empty">Analysis pending. Hospital suggestions will appear here.</div>`;
-  return hs.map((h, i) => `<div class="hosp ${i === 0 ? "best" : ""}">
-      <div class="row"><strong>${esc(h.name)}</strong>${i === 0 ? '<span class="chip green grow-0">RECOMMENDED</span>' : ""}</div>
+  const all = hospitalsOf(a);
+  const hs = all.filter((h) => h.verification_status === "verified").slice(0, 3);
+  const unverified = all.filter((h) => h.verification_status !== "verified");
+  if (!hs.length) {
+    const names = unverified.map((hospital) => esc(hospital.name)).join(", ");
+    return `<div class="empty">No verified hospitals are available near this alert. Unverified records are excluded from recommendations.${names ? `<br>Unverified: ${names}` : ""}</div>`;
+  }
+  const recommendations = hs.map((h, i) => `<div class="hosp ${i === 0 ? "best" : ""}">
+      <div class="row"><strong>${esc(h.name)}</strong><span class="badge">verified</span>${i === 0 ? '<span class="chip green grow-0">RECOMMENDED</span>' : ""}</div>
       <div class="muted">${h.distance_km != null ? esc(h.distance_km) + " km" : ""}${h.eta_min != null ? " \u00b7 ~" + esc(h.eta_min) + " min" : ""}</div>
       <div class="tags">${(h.capabilities || []).map((c) => `<span class="tag">${esc(c)}</span>`).join("")}</div>
       ${h.why ? `<div class="muted">${esc(h.why)}</div>` : ""}</div>`).join("");
+  const disclaimer = unverified.length
+    ? `<p class="muted">Unverified records are not recommended: ${unverified.map((hospital) => esc(hospital.name)).join(", ")}</p>`
+    : "";
+  return recommendations + disclaimer;
 }
 
 function renderDetail() {
@@ -356,7 +430,7 @@ function select(id, fit = true) {
   const a = state.alerts.get(id);
   if (!fit || !a) return;
   const pts = [[a.data.lat, a.data.lng]];
-  const h = hospitalsOf(a).find(okLL);
+  const h = hospitalsOf(a).find((hospital) => hospital.verification_status === "verified" && okLL(hospital));
   if (h) pts.push([h.lat, h.lng]);
   map.fitBounds(L.latLngBounds(pts), { paddingTopLeft: [60, 60], paddingBottomRight: [window.innerWidth > 900 ? 440 : 60, 60], maxZoom: 15 });
 }
@@ -405,10 +479,16 @@ function onNewAlert(a) {
 }
 
 // ---------- realtime connection ----------
-let retry = 0;
-function setConn(up) { const c = $("conn"); c.textContent = up ? "Live" : "Reconnecting..."; c.className = "pill " + (up ? "live" : "down"); }
+let retry = 0, reconnectCount = 0;
+function setConn(up) {
+  const c = $("conn");
+  c.textContent = up ? "Live" : `Reconnecting (${reconnectCount})...`;
+  c.className = "pill " + (up ? "live" : "down");
+}
 function connect() {
-  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws");
+  const wsUrl = new URL("/ws", API_BASE_URL || location.origin);
+  wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+  const ws = new WebSocket(wsUrl);
   ws.onopen = () => { retry = 0; setConn(true); };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
@@ -417,7 +497,7 @@ function connect() {
       renderAll();
       if (state.firstSnapshot) {
         state.firstSnapshot = false;
-        fitAll();
+        fitInitialMap();
       }
     } else if (m.type === "alert_created") { state.alerts.set(m.alert.id, m.alert); renderAll(); onNewAlert(m.alert); }
     else if (m.type === "alert_updated") {
@@ -427,7 +507,7 @@ function connect() {
       }
     }
   };
-  ws.onclose = () => { setConn(false); setTimeout(connect, Math.min(5000, 500 * 2 ** retry++)); };
+  ws.onclose = () => { reconnectCount++; setConn(false); setTimeout(connect, Math.min(5000, 500 * 2 ** retry++)); };
   ws.onerror = () => ws.close();
 }
 
@@ -435,9 +515,17 @@ function connect() {
 async function setStatus(id, to, btn) {
   if (btn) btn.disabled = true;
   try {
-    const r = await fetch("/alerts/" + encodeURIComponent(id), { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: to }) });
-    if (!r.ok) throw new Error(r.status);
-  } catch (_) { toast("Could not update the status. Try again."); if (btn) btn.disabled = false; }
+    const r = await fetch(apiUrl("/alerts/" + encodeURIComponent(id)), { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: to }) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const alert = await r.json();
+    state.alerts.set(alert.id, alert);
+    renderAll();
+    toast("Status updated.");
+  } catch (error) {
+    console.error("Alert status update failed:", error);
+    toast("Could not update the status. The previous status is unchanged; try again.");
+    if (btn) btn.disabled = false;
+  }
 }
 $("list").addEventListener("click", (e) => { const c = e.target.closest(".card"); if (c) select(c.dataset.id); });
 $("detail").addEventListener("click", (e) => {
@@ -452,6 +540,7 @@ $("tabAll").onclick = () => { state.filter = "all"; renderAll(); };
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") deselect(); });
 
 renderAll();
+loadHospitalMarkers();
 connect();
 </script>
 </body>

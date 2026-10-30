@@ -2,6 +2,8 @@
 
 from typing import Literal, TypedDict
 
+from solvex.storage import find_nearest_hospitals
+
 
 class SeverityResult(TypedDict):
     score: int
@@ -17,6 +19,7 @@ class HospitalRecommendation(TypedDict):
     eta_min: int
     capabilities: list[str]
     why: str
+    verification_status: Literal["verified"]
 
 
 class AnalysisResult(TypedDict):
@@ -92,25 +95,8 @@ def compute_severity(data: dict) -> SeverityResult:
     }
 
 
-def recommend_hospitals(_data: dict | None = None) -> list[HospitalRecommendation]:
-    """Return a small set of realistic demo hospitals for the dashboard."""
-    return [
-        {
-            "name": "University Hospital Center",
-            "lat": 36.755,
-            "lng": 3.061,
-            "distance_km": 2.4,
-            "eta_min": 8,
-            "capabilities": ["trauma", "orthopedic", "ICU"],
-            "why": "Nearest trauma center with emergency surgery capacity",
-        },
-        {
-            "name": "Emergency Care Center",
-            "lat": 36.770,
-            "lng": 3.045,
-            "distance_km": 4.1,
-            "eta_min": 12,
-            "capabilities": ["general surgery", "ambulance support"],
-            "why": "Suitable for urgent stabilization and transfer",
-        },
-    ]
+def recommend_hospitals(data: dict | None = None) -> list[HospitalRecommendation]:
+    """Recommend only verified hospitals near an alert's coordinates."""
+    if data is None or data.get("lat") is None or data.get("lng") is None:
+        return []
+    return find_nearest_hospitals(float(data["lng"]), float(data["lat"]))
