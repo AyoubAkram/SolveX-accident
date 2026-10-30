@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#10130f">
+    <meta name="description" content="Turn your phone into a simple, private motion detector using its built-in movement sensors.">
+    <title>Stillwatch — Motion Detector</title>
+    <link rel="stylesheet" href="styles.css">
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="#" aria-label="Stillwatch home">
+          <span class="brand-mark" aria-hidden="true"><span></span></span>
+          <span>stillwatch</span>
+        </a>
+        <span class="privacy-badge"><span class="privacy-dot"></span> PRIVATE BY DESIGN</span>
+      </header>
+
+      <section class="intro" aria-labelledby="page-title">
+        <p class="eyebrow"><span class="eyebrow-line"></span> YOUR PERSONAL WATCH</p>
+        <h1 id="page-title">A little more<br><em>peace of mind.</em></h1>
+        <p class="intro-copy">Turn your phone into a motion sensor. Set it down, start monitoring, and get an alert when the device moves.</p>
+      </section>
+
+      <section class="monitor-card" aria-label="Motion detector controls">
+        <div class="sensor-frame" id="sensor-frame">
+          <div class="sensor-visual" id="sensor-visual" aria-hidden="true">
+            <div class="sensor-ring sensor-ring-outer"></div>
+            <div class="sensor-ring sensor-ring-inner"></div>
+            <div class="phone-illustration">
+              <span class="phone-speaker"></span>
+              <span class="phone-screen"><span></span></span>
+              <span class="phone-home"></span>
+            </div>
+          </div>
+          <div class="preview-top">
+            <span class="live-label"><span class="live-dot"></span><span id="preview-state">SENSOR OFF</span></span>
+            <span class="local-label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 2.5 4v3.8c0 3.2 2.3 5.7 5.5 6.7 3.2-1 5.5-3.5 5.5-6.7V4L8 1.5Z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="m5.5 8 1.7 1.7 3.5-3.6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg> DEVICE SENSOR</span>
+          </div>
+          <div class="preview-bottom">
+            <span id="sensor-hint">Set your phone down to begin</span>
+            <span id="clock">--:--</span>
+          </div>
+        </div>
+
+        <div class="monitor-status">
+          <div class="status-copy">
+            <span class="status-kicker">MONITOR STATUS</span>
+            <strong id="status-title">Not monitoring</strong>
+          </div>
+          <span class="status-pill" id="status-pill"><span></span><span id="status-label">STANDBY</span></span>
+        </div>
+
+        <button class="start-button" id="toggle-monitor" type="button">
+          <svg class="button-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 4.5v11l9-5.5-9-5.5Z" fill="currentColor"/></svg>
+          <span id="button-label">Start monitoring</span>
+          <svg class="button-arrow" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <p class="permission-note" id="permission-note">Your browser may ask permission to use the device motion sensor.</p>
+        <p class="error-message" id="error-message" role="alert" hidden></p>
+
+        <div class="settings">
+          <div class="setting-heading">
+            <div>
+              <span class="setting-title">Sensitivity</span>
+              <span class="setting-subtitle">How much movement triggers an alert</span>
+            </div>
+            <span class="sensitivity-value" id="sensitivity-value">Balanced</span>
+          </div>
+          <input id="sensitivity" type="range" min="1" max="3" value="2" aria-label="Motion detection sensitivity">
+          <div class="range-labels"><span>LESS</span><span>MORE</span></div>
+        </div>
+      </section>
+
+      <section class="activity-card" aria-labelledby="activity-title">
+        <div class="activity-heading">
+          <div>
+            <p class="eyebrow small-eyebrow"><span class="eyebrow-line"></span> LIVE READOUT</p>
+            <h2 id="activity-title">Activity</h2>
+          </div>
+          <span class="activity-counter"><span id="event-count">0</span> EVENTS</span>
+        </div>
+        <div class="activity-meter" role="meter" aria-label="Current motion level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="meter-fill" id="meter-fill"></div>
+        </div>
+        <div class="meter-labels"><span>STILL</span><span id="activity-level">Waiting for sensor</span><span>MOVEMENT</span></div>
+        <div class="event-row" id="latest-event">
+          <span class="event-symbol" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 2.5a5 5 0 0 0-5 5v2.2c0 .6-.2 1.1-.6 1.5L3.5 12v1h13v-1l-.9-.8a2 2 0 0 1-.6-1.5V7.5a5 5 0 0 0-5-5ZM8 15a2 2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+          <span id="event-message">No movement detected yet</span>
+          <time id="event-time"></time>
+        </div>
+      </section>
+
+      <footer>
+        <span>YOUR SPACE STAYS YOURS.</span>
+        <span>Motion detection happens on this device.</span>
+      </footer>
+    </main>
+  </body>
+</html>
