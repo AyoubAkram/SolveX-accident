@@ -6,6 +6,7 @@ import uuid
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import HTMLResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
 
 from solvex.contracts import AlertIn, DetailsUpdate, StatusUpdate
 from solvex.realtime import hub
@@ -13,8 +14,9 @@ from solvex.storage import (
     get_alert,
     insert_alert,
     list_alerts,
-    set_alert_data,
-    set_status,
+    merge_alert_data,
+    transition_status,
+    database_ready,
 )
 
 router = APIRouter()
@@ -52,26 +54,30 @@ async def api_docs():
 
 @router.get("/health")
 async def health():
+    if not await run_in_threadpool(database_ready):
+        raise HTTPException(
+            503,
+            detail={"code": "database_unavailable", "message": "MongoDB is unavailable."},
+        )
     return {"ok": True}
 
 
 @router.post("/alerts", status_code=201)
 async def create_alert(payload: AlertIn):
     alert_id = uuid.uuid4().hex[:8]
-    insert_alert(alert_id, time.time(), payload.model_dump_json())
-    alert = get_alert(alert_id)
+    alert = await run_in_threadpool(insert_alert, alert_id, time.time(), payload.model_dump_json())
     await hub.broadcast({"type": "alert_created", "alert": alert})
     return alert
 
 
 @router.get("/alerts")
 async def alerts():
-    return list_alerts()
+    return await run_in_threadpool(list_alerts)
 
 
 @router.get("/alerts/{alert_id}")
 async def alert_detail(alert_id: str):
-    alert = get_alert(alert_id)
+    alert = await run_in_threadpool(get_alert, alert_id)
     if not alert:
         raise HTTPException(404, "Alert not found")
     return alert
@@ -79,27 +85,28 @@ async def alert_detail(alert_id: str):
 
 @router.patch("/alerts/{alert_id}")
 async def update_status(alert_id: str, body: StatusUpdate):
-    alert = get_alert(alert_id)
-    if not alert:
-        raise HTTPException(404, "Alert not found")
-    if body.status not in ALLOWED_NEXT[alert["status"]]:
-        raise HTTPException(409, f"Cannot go from '{alert['status']}' to '{body.status}'")
-    set_status(alert_id, body.status)
-    alert = get_alert(alert_id)
+    alert, current_status = await run_in_threadpool(
+        transition_status, alert_id, body.status, ALLOWED_NEXT
+    )
+    if alert is None:
+        if current_status is None:
+            raise HTTPException(404, "Alert not found")
+        raise HTTPException(409, f"Cannot go from '{current_status}' to '{body.status}'")
     await hub.broadcast({"type": "alert_updated", "alert": alert})
     return alert
 
 
 @router.patch("/alerts/{alert_id}/details")
 async def update_details(alert_id: str, body: DetailsUpdate):
-    alert = get_alert(alert_id)
+    alert = await run_in_threadpool(get_alert, alert_id)
     if not alert:
         raise HTTPException(404, "Alert not found")
     changes = body.model_dump(exclude_none=True)
     if not changes:
         raise HTTPException(422, "No details provided")
-    set_alert_data(alert_id, {**alert["data"], **changes})
-    alert = get_alert(alert_id)
+    alert = await run_in_threadpool(merge_alert_data, alert_id, changes)
+    if alert is None:
+        raise HTTPException(404, "Alert not found")
     await hub.broadcast({"type": "alert_updated", "alert": alert})
     return alert
 
@@ -108,7 +115,8 @@ async def update_details(alert_id: str, body: DetailsUpdate):
 async def websocket_endpoint(ws: WebSocket):
     await hub.connect(ws)
     try:
-        await ws.send_json({"type": "snapshot", "alerts": list_alerts()})
+        snapshot = await run_in_threadpool(list_alerts)
+        await ws.send_json({"type": "snapshot", "alerts": snapshot})
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:

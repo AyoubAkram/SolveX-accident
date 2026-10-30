@@ -4,18 +4,22 @@ The real severity + hospital engine (analysis.py) will produce `analysis` itself
 this lets the dashboard owner and the pitch owner see the dashboard with real-looking data.
 
     python seed_demo.py            # server must be running on localhost:8000
-    BASE=http://localhost:8000 SOLVEX_DB=alerts.db python seed_demo.py
+    BASE=http://localhost:8000 SOLVEX_MONGODB_URI=mongodb://localhost:27017/alert_system python seed_demo.py
 
 Hospital names/positions below are PLACEHOLDERS (approximate, central Algiers). Replace with real OSM data.
 """
 import json
 import math
 import os
-import sqlite3
 import urllib.request
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 BASE = os.environ.get("BASE", "http://localhost:8000")
-DB = os.environ.get("SOLVEX_DB", "alerts.db")
+
+from solvex.storage import close_db, init_db, set_analysis
 
 HOSPITALS = [
     {"name": "Demo Hospital A (trauma centre)", "lat": 36.7469, "lng": 3.0590, "capabilities": ["trauma", "icu", "neurosurgery"]},
@@ -63,20 +67,22 @@ def call(path, method="GET", body=None):
     return json.loads(urllib.request.urlopen(req).read())
 
 
-for i, s in enumerate(SCENARIOS):
-    alert = call("/alerts", "POST", {
-        "device_id": f"demo-{i + 1}", "lat": s["lat"], "lng": s["lng"], "accuracy": 12, "source": "simulated",
-        "impact_g": s["impact_g"], "speed_before": s["speed_before"], "rollover": s["rollover"],
-        "conscious": s["conscious"], "bleeding": s["bleeding"], "victims": s["victims"]})
-    analysis = {"severity": {"score": s["score"], "level": s["level"], "reasons": s["reasons"]},
-                "hospitals": hospitals_for(s["lat"], s["lng"], s["need"])}
-    db = sqlite3.connect(DB)
-    db.execute("UPDATE alerts SET analysis=? WHERE id=?", (json.dumps(analysis), alert["id"]))
-    db.commit()
-    db.close()
-    call(f"/alerts/{alert['id']}/details", "PATCH", {"victims": s["victims"]})  # re-broadcasts the alert WITH its analysis
-    if s.get("status") in ("dispatched", "closed"):
-        call(f"/alerts/{alert['id']}", "PATCH", {"status": "dispatched"})
-    if s.get("status") == "closed":
-        call(f"/alerts/{alert['id']}", "PATCH", {"status": "closed"})
-    print("seeded", alert["id"], s["level"])
+init_db()
+try:
+    for i, s in enumerate(SCENARIOS):
+        alert = call("/alerts", "POST", {
+            "device_id": f"demo-{i + 1}", "lat": s["lat"], "lng": s["lng"], "accuracy": 12, "source": "simulated",
+            "impact_g": s["impact_g"], "speed_before": s["speed_before"], "rollover": s["rollover"],
+            "conscious": s["conscious"], "bleeding": s["bleeding"], "victims": s["victims"]})
+        analysis = {"severity": {"score": s["score"], "level": s["level"], "reasons": s["reasons"]},
+                    "hospitals": hospitals_for(s["lat"], s["lng"], s["need"])}
+        if not set_analysis(alert["id"], analysis):
+            raise RuntimeError(f"Could not add demo analysis to alert {alert['id']}")
+        call(f"/alerts/{alert['id']}/details", "PATCH", {"victims": s["victims"]})  # re-broadcasts the alert WITH its analysis
+        if s.get("status") in ("dispatched", "closed"):
+            call(f"/alerts/{alert['id']}", "PATCH", {"status": "dispatched"})
+        if s.get("status") == "closed":
+            call(f"/alerts/{alert['id']}", "PATCH", {"status": "closed"})
+        print("seeded", alert["id"], s["level"])
+finally:
+    close_db()

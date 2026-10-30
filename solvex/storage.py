@@ -1,78 +1,131 @@
-"""SQLite persistence for alerts."""
+"""MongoDB persistence for alert records."""
 
 import json
 import os
-import sqlite3
-from contextlib import closing
 from typing import Optional
 
-DB_PATH = os.environ.get("SOLVEX_DB", "alerts.db")
+from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
+from pymongo.database import Database
+from pymongo.errors import PyMongoError
 
-
-def db_connect():
-    return closing(sqlite3.connect(DB_PATH))
+DEFAULT_MONGODB_URI = "mongodb://localhost:27017/alert_system"
+_client: MongoClient | None = None
+_database: Database | None = None
 
 
 def init_db() -> None:
-    with db_connect() as db:
-        db.execute(
-            """CREATE TABLE IF NOT EXISTS alerts (
-                 id TEXT PRIMARY KEY,
-                 received_at REAL NOT NULL,
-                 status TEXT NOT NULL,
-                 data TEXT NOT NULL,
-                 analysis TEXT NOT NULL
-               )"""
+    """Connect to MongoDB, verify readiness, and create the API indexes."""
+    global _client, _database
+    if _client is not None:
+        _client.admin.command("ping")
+        return
+
+    uri = os.environ.get("SOLVEX_MONGODB_URI", DEFAULT_MONGODB_URI)
+    client = MongoClient(uri, serverSelectionTimeoutMS=5000, connectTimeoutMS=5000)
+    try:
+        client.admin.command("ping")
+        database = client.get_default_database()
+        alerts = database["alerts"]
+        alerts.create_index([("id", ASCENDING)], unique=True, name="api_alert_id_unique")
+        alerts.create_index(
+            [("status", ASCENDING), ("received_at", DESCENDING)],
+            name="api_alert_status_received",
         )
-        db.commit()
-
-
-def insert_alert(alert_id: str, received_at: float, data_json: str) -> None:
-    with db_connect() as db:
-        db.execute(
-            "INSERT INTO alerts (id, received_at, status, data, analysis) VALUES (?,?,?,?,?)",
-            (alert_id, received_at, "received", data_json, "{}"),
+        alerts.create_index(
+            [("data.device_id", ASCENDING), ("received_at", DESCENDING)],
+            name="api_alert_device_received",
         )
-        db.commit()
+    except PyMongoError:
+        client.close()
+        raise
+
+    _client = client
+    _database = database
 
 
-def set_status(alert_id: str, status: str) -> None:
-    with db_connect() as db:
-        db.execute("UPDATE alerts SET status=? WHERE id=?", (status, alert_id))
-        db.commit()
+def close_db() -> None:
+    global _client, _database
+    if _client is not None:
+        _client.close()
+    _client = None
+    _database = None
 
 
-def set_alert_data(alert_id: str, data: dict) -> None:
-    with db_connect() as db:
-        db.execute(
-            "UPDATE alerts SET data=? WHERE id=?",
-            (json.dumps(data), alert_id),
-        )
-        db.commit()
+def _alerts():
+    if _database is None:
+        raise RuntimeError("MongoDB storage is not initialized; call init_db() during startup")
+    return _database["alerts"]
 
 
-def row_to_alert(row) -> dict:
+def database_ready() -> bool:
+    try:
+        if _client is None:
+            return False
+        _client.admin.command("ping")
+    except PyMongoError:
+        return False
+    return True
+
+
+def insert_alert(alert_id: str, received_at: float, data_json: str) -> dict:
+    document = {
+        "id": alert_id,
+        "received_at": received_at,
+        "status": "received",
+        "data": json.loads(data_json),
+        "analysis": {},
+    }
+    _alerts().insert_one(document)
+    return row_to_alert(document)
+
+
+def transition_status(
+    alert_id: str,
+    status: str,
+    allowed_next: dict[str, set[str]],
+) -> tuple[Optional[dict], Optional[str]]:
+    allowed_current = [current for current, next_statuses in allowed_next.items() if status in next_statuses]
+    updated = _alerts().find_one_and_update(
+        {"id": alert_id, "status": {"$in": allowed_current}},
+        {"$set": {"status": status}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if updated:
+        return row_to_alert(updated), None
+    existing = _alerts().find_one({"id": alert_id}, {"status": 1})
+    return (None, existing["status"]) if existing else (None, None)
+
+
+def merge_alert_data(alert_id: str, changes: dict) -> Optional[dict]:
+    fields = {f"data.{key}": value for key, value in changes.items()}
+    updated = _alerts().find_one_and_update(
+        {"id": alert_id},
+        {"$set": fields},
+        return_document=ReturnDocument.AFTER,
+    )
+    return row_to_alert(updated) if updated else None
+
+
+def set_analysis(alert_id: str, analysis: dict) -> bool:
+    result = _alerts().update_one({"id": alert_id}, {"$set": {"analysis": analysis}})
+    return result.matched_count == 1
+
+
+def row_to_alert(document: dict) -> dict:
     return {
-        "id": row[0],
-        "received_at": row[1],
-        "status": row[2],
-        "data": json.loads(row[3]),
-        "analysis": json.loads(row[4]),
+        "id": document["id"],
+        "received_at": document["received_at"],
+        "status": document["status"],
+        "data": document["data"],
+        "analysis": document.get("analysis", {}),
     }
 
 
 def get_alert(alert_id: str) -> Optional[dict]:
-    with db_connect() as db:
-        row = db.execute(
-            "SELECT id, received_at, status, data, analysis FROM alerts WHERE id=?",
-            (alert_id,),
-        ).fetchone()
-    return row_to_alert(row) if row else None
+    document = _alerts().find_one({"id": alert_id})
+    return row_to_alert(document) if document else None
 
 
 def list_alerts() -> list[dict]:
-    with db_connect() as db:
-        rows = db.execute(
-            "SELECT id, received_at, status, data, analysis FROM alerts ORDER BY received_at DESC"
-        ).fetchall()
-    return [row_to_alert(row) for row in rows]
+    documents = _alerts().find().sort("received_at", DESCENDING)
+    return [row_to_alert(document) for document in documents]

@@ -1,12 +1,27 @@
 """API, persistence, real-time, and static-front-end integration tests."""
 import os
-import tempfile
+import uuid
 
-os.environ["SOLVEX_DB"] = os.path.join(tempfile.mkdtemp(), "test.db")
+TEST_DB_NAME = f"solvex_test_{uuid.uuid4().hex}"
+os.environ["SOLVEX_MONGODB_URI"] = f"mongodb://localhost:27017/{TEST_DB_NAME}"
 
+import pytest  # noqa: E402
+from pymongo import MongoClient  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from main import app  # noqa: E402
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolate_mongodb_test_database():
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    mongo.admin.command("ping")
+    try:
+        yield
+    finally:
+        mongo.drop_database(TEST_DB_NAME)
+        mongo.close()
+
 
 ALERT = {
     "device_id": "phone-1",
@@ -53,6 +68,11 @@ def test_validation():
     with TestClient(app) as client:
         assert client.post("/alerts", json={**ALERT, "lat": 999}).status_code == 422
         assert client.post("/alerts", json={"lat": 1}).status_code == 422
+
+
+def test_health_checks_mongodb():
+    with TestClient(app) as client:
+        assert client.get("/health").json() == {"ok": True}
 
 
 def test_details_update_and_static():

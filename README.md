@@ -2,19 +2,34 @@
 
 SolveX is an early prototype for sending vehicle-crash alerts from a phone to a
 dispatcher dashboard. This repository is a collaboration-ready skeleton: the
-API, SQLite storage, WebSocket updates, victim page, dashboard, and demo data
+API, MongoDB storage, WebSocket updates, victim page, dashboard, and demo data
 are connected. Device authentication, rate limiting, deduplication, production
 crash detection, and real severity/hospital recommendations are not implemented.
 
 ## Run locally on Windows
 
-Run these commands in PowerShell from the project folder. They use the virtual
-environment directly, so PowerShell script activation is not required:
+Start the MongoDB Community Server Windows service, then run these commands in
+PowerShell from the project folder. They use the virtual environment directly,
+so PowerShell script activation is not required:
 
 ```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m uvicorn main:app --reload --host 127.0.0.1 --port 8000
+mongosh "mongodb://localhost:27017/alert_system" .\db\init.js
+.\.venv\Scripts\python.exe -m uvicorn main:app --reload --env-file .env --host 127.0.0.1 --port 8000
 ```
+
+The MongoDB setup command creates or updates the collections, validators, and
+indexes. The API defaults to
+`mongodb://localhost:27017/alert_system`; set `SOLVEX_MONGODB_URI` in your
+environment or `.env` to use another MongoDB URI. The server verifies MongoDB
+at startup and exits with an error if it cannot connect.
+The initializer also upserts the 20 hospital records in `db/init.js` by name,
+so rerunning it does not create duplicates. Their coordinates and capability
+labels were supplied for this project and are explicitly marked
+`verification_status: "unverified"`. Confirm them with authoritative sources
+before using them for operational decisions; the application does not yet
+automatically recommend hospitals from this collection.
 
 Keep the server terminal open. Open these URLs:
 
@@ -60,7 +75,7 @@ solvex/
   application.py           Creates FastAPI, startup, middleware, and static mounts
   routes.py                HTTP and WebSocket endpoints
   contracts.py             Pydantic request validation and shared API models
-  storage.py               SQLite initialization and alert persistence
+  storage.py               MongoDB connection and alert persistence
   realtime.py              WebSocket client hub and broadcasts
   analysis.py              Shared type contract for future analysis implementation
 static/
@@ -70,7 +85,7 @@ detection/                 Detection/offline/SMS work guidance
 tests/
   test_api.py              API, WebSocket, and front-end integration tests
 seed_demo.py               Inserts synthetic alerts for dashboard development
-alerts.db                  Local SQLite database, created/used by the app
+MongoDB `alert_system`     Local database used by the app
 ```
 
 Avoid putting all backend behavior back into `main.py`; keep it as the stable
@@ -85,8 +100,8 @@ modules without touching each other's work.
    `solvex/contracts.py` validates fields such as latitude, longitude, and
    victim count. Invalid input gets a `422` response.
 3. The route creates an ID and asks `solvex/storage.py` to store the alert in
-   SQLite (`alerts.db`). A stored alert contains its status, input data, and an
-   `analysis` object. Analysis is currently empty for live alerts.
+   MongoDB. A stored alert contains its status, input data, and an `analysis`
+   object. Analysis is currently empty for live alerts.
 4. `solvex/realtime.py` broadcasts `alert_created` over `/ws`. The dashboard
    receives it and adds the alert to the list and map. When the dispatcher
    changes status, `PATCH /alerts/{id}` validates the transition, saves it, and
@@ -94,9 +109,9 @@ modules without touching each other's work.
 5. Follow-up victim details use `PATCH /alerts/{id}/details`; the updated
    alert is saved and broadcast in the same way.
 
-`solvex/application.py` assembles these pieces, initializes the database at
-startup, and serves both front ends from the same origin. `main.py` only
-exports that app for Uvicorn.
+`solvex/application.py` assembles these pieces, initializes the MongoDB
+connection at startup, and serves both front ends from the same origin.
+`main.py` only exports that app for Uvicorn.
 
 ## Shared contracts and safe collaboration
 
@@ -122,6 +137,12 @@ exports that app for Uvicorn.
 - `PATCH /alerts/{id}/details` — merge follow-up victim details.
 - `WS /ws` — initial snapshot, then live alert events.
 - `GET /health` — health check.
+
+The app now writes new alerts to MongoDB. It does not import, copy, or delete
+existing records from `alerts.db`; the SQLite file is left untouched. If you
+previously used SQLite, the old records remain in that file and are not shown
+in the MongoDB-backed dashboard. MongoDB storage does not require the old
+SQLite database.
 
 ## Security and phone testing
 

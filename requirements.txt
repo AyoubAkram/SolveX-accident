@@ -2,3 +2,5 @@ fastapi
 uvicorn[standard]
 httpx2
 pytest
+pymongo>=4.9,<5
+python-dotenv
