@@ -1,103 +1,633 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-    <meta name="theme-color" content="#10130f">
-    <meta name="description" content="Turn your phone into a simple, private motion detector using its built-in movement sensors.">
-    <title>Stillwatch — Motion Detector</title>
-    <link rel="stylesheet" href="styles.css">
-    <script src="app.js" defer></script>
-  </head>
-  <body>
-    <main class="app-shell">
-      <header class="topbar">
-        <a class="brand" href="#" aria-label="Stillwatch home">
-          <span class="brand-mark" aria-hidden="true"><span></span></span>
-          <span>stillwatch</span>
-        </a>
-        <span class="privacy-badge"><span class="privacy-dot"></span> PRIVATE BY DESIGN</span>
-      </header>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>SolveX 3.0 – Crash detector</title>
+  <style>
+    :root {
+      --bg: #f6f5f1;
+      --fg: #1d1d1b;
+      --card: #ffffff;
+      --line: #d9d6cc;
+      --ok: #1f7a4d;
+      --bad: #b3261e;
+      --soft: #eef1ee;
+      --shadow: rgba(0, 0, 0, 0.08);
+    }
 
-      <section class="intro" aria-labelledby="page-title">
-        <p class="eyebrow"><span class="eyebrow-line"></span> YOUR PERSONAL WATCH</p>
-        <h1 id="page-title">A little more<br><em>peace of mind.</em></h1>
-        <p class="intro-copy">Turn your phone into a motion sensor. Set it down, start monitoring, and get an alert when the device moves.</p>
-      </section>
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #16181a;
+        --fg: #ececea;
+        --card: #202325;
+        --line: #3a3e41;
+        --ok: #5fd39a;
+        --bad: #ff8a80;
+        --soft: #1c1f22;
+      }
+    }
 
-      <section class="monitor-card" aria-label="Motion detector controls">
-        <div class="sensor-frame" id="sensor-frame">
-          <div class="sensor-visual" id="sensor-visual" aria-hidden="true">
-            <div class="sensor-ring sensor-ring-outer"></div>
-            <div class="sensor-ring sensor-ring-inner"></div>
-            <div class="phone-illustration">
-              <span class="phone-speaker"></span>
-              <span class="phone-screen"><span></span></span>
-              <span class="phone-home"></span>
-            </div>
-          </div>
-          <div class="preview-top">
-            <span class="live-label"><span class="live-dot"></span><span id="preview-state">SENSOR OFF</span></span>
-            <span class="local-label"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5 2.5 4v3.8c0 3.2 2.3 5.7 5.5 6.7 3.2-1 5.5-3.5 5.5-6.7V4L8 1.5Z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="m5.5 8 1.7 1.7 3.5-3.6" fill="none" stroke="currentColor" stroke-width="1.2"/></svg> DEVICE SENSOR</span>
-          </div>
-          <div class="preview-bottom">
-            <span id="sensor-hint">Set your phone down to begin</span>
-            <span id="clock">--:--</span>
-          </div>
-        </div>
+    * { box-sizing: border-box; }
 
-        <div class="monitor-status">
-          <div class="status-copy">
-            <span class="status-kicker">MONITOR STATUS</span>
-            <strong id="status-title">Not monitoring</strong>
-          </div>
-          <span class="status-pill" id="status-pill"><span></span><span id="status-label">STANDBY</span></span>
-        </div>
+    html, body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font: 16px/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
 
-        <button class="start-button" id="toggle-monitor" type="button">
-          <svg class="button-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M7 4.5v11l9-5.5-9-5.5Z" fill="currentColor"/></svg>
-          <span id="button-label">Start monitoring</span>
-          <svg class="button-arrow" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4-4 4 4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </button>
-        <p class="permission-note" id="permission-note">Your browser may ask permission to use the device motion sensor.</p>
-        <p class="error-message" id="error-message" role="alert" hidden></p>
+    body {
+      max-width: 560px;
+      margin: 0 auto;
+      padding: 16px;
+    }
 
-        <div class="settings">
-          <div class="setting-heading">
-            <div>
-              <span class="setting-title">Sensitivity</span>
-              <span class="setting-subtitle">How much movement triggers an alert</span>
-            </div>
-            <span class="sensitivity-value" id="sensitivity-value">Balanced</span>
-          </div>
-          <input id="sensitivity" type="range" min="1" max="3" value="2" aria-label="Motion detection sensitivity">
-          <div class="range-labels"><span>LESS</span><span>MORE</span></div>
-        </div>
-      </section>
+    h1 {
+      font-size: 1.35rem;
+      margin: 0 0 12px;
+    }
 
-      <section class="activity-card" aria-labelledby="activity-title">
-        <div class="activity-heading">
-          <div>
-            <p class="eyebrow small-eyebrow"><span class="eyebrow-line"></span> LIVE READOUT</p>
-            <h2 id="activity-title">Activity</h2>
-          </div>
-          <span class="activity-counter"><span id="event-count">0</span> EVENTS</span>
-        </div>
-        <div class="activity-meter" role="meter" aria-label="Current motion level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
-          <div class="meter-fill" id="meter-fill"></div>
-        </div>
-        <div class="meter-labels"><span>STILL</span><span id="activity-level">Waiting for sensor</span><span>MOVEMENT</span></div>
-        <div class="event-row" id="latest-event">
-          <span class="event-symbol" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 2.5a5 5 0 0 0-5 5v2.2c0 .6-.2 1.1-.6 1.5L3.5 12v1h13v-1l-.9-.8a2 2 0 0 1-.6-1.5V7.5a5 5 0 0 0-5-5ZM8 15a2 2 0 0 0 4 0" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-          <span id="event-message">No movement detected yet</span>
-          <time id="event-time"></time>
-        </div>
-      </section>
+    section {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 12px;
+      box-shadow: 0 6px 18px var(--shadow);
+    }
 
-      <footer>
-        <span>YOUR SPACE STAYS YOURS.</span>
-        <span>Motion detection happens on this device.</span>
-      </footer>
-    </main>
-  </body>
+    button, input {
+      font: inherit;
+    }
+
+    button {
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--card);
+      color: var(--fg);
+      margin: 4px 4px 4px 0;
+      min-height: 44px;
+      cursor: pointer;
+    }
+
+    button.main {
+      background: var(--fg);
+      color: var(--bg);
+      border-color: var(--fg);
+    }
+
+    button:focus-visible,
+    input:focus-visible {
+      outline: 3px solid #3b82f6;
+      outline-offset: 2px;
+    }
+
+    .big {
+      font-size: 2.4rem;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 6px 0;
+    }
+
+    label {
+      display: block;
+      margin-top: 10px;
+      font-weight: 600;
+    }
+
+    input[type="range"] {
+      width: 100%;
+      margin-top: 8px;
+    }
+
+    input[type="text"] {
+      width: 100%;
+      margin-top: 8px;
+      padding: 10px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--fg);
+    }
+
+    #state {
+      font-weight: 700;
+    }
+
+    #log {
+      height: 140px;
+      overflow: auto;
+      white-space: pre-wrap;
+      font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: var(--soft);
+      border-radius: 8px;
+      padding: 8px;
+      margin-top: 8px;
+    }
+
+    .alert {
+      border-color: var(--bad);
+    }
+
+    #drive {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      background: #000;
+      color: #e8e8e8;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 24px;
+    }
+
+    #drive[hidden] {
+      display: none;
+    }
+
+    #drive .big {
+      font-size: 3rem;
+    }
+
+    #drive button {
+      background: #000;
+      color: #e8e8e8;
+      border-color: #555;
+      margin-top: 32px;
+    }
+
+    .warning {
+      background: #fff3cd;
+      color: #4d3b00;
+      border: 1px solid #ffe08a;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 0.9rem;
+      margin-bottom: 12px;
+      display: none;
+    }
+
+    .warning.show {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <div id="httpsWarning" class="warning" role="alert">
+    Warning: phone sensors only work on HTTPS pages. Open this page with HTTPS or use localhost.
+  </div>
+
+  <h1>Crash detector – test bench</h1>
+
+  <section>
+    <button class="main" id="start">Start sensors</button>
+    <button id="sim">Simulate crash</button>
+    <button id="driveBtn">Driving mode</button>
+
+    <div class="row"><span>State</span><span id="state">stopped</span></div>
+    <div class="row"><span>Screen kept awake</span><span id="wake">no</span></div>
+    <div class="row"><span>Force now</span><span class="big" id="g">0.0 g</span></div>
+    <div class="row"><span>Speed (GPS)</span><span id="spd">– km/h</span></div>
+    <div class="row"><span>Peak force (last 5 s)</span><span id="peak">0.0 g</span></div>
+  </section>
+
+  <section id="countdown" hidden class="alert">
+    <strong>Possible crash detected.</strong>
+    <div class="big" id="count">10</div>
+    <button class="main" id="ok">I'm OK – cancel</button>
+  </section>
+
+  <section>
+    <strong>Why it was flagged (or not)</strong>
+    <div id="c1">– 1. Hard impact</div>
+    <div id="c2">– 2. Not a dropped phone</div>
+    <div id="c3">– 3. Was driving before</div>
+    <div id="c4">– 4. Vehicle stopped after</div>
+    <div style="font-size:.85rem; opacity:.75; margin-top:6px;">An alert needs all four ✓.</div>
+  </section>
+
+  <section>
+    <strong>Tuning</strong>
+
+    <label>Impact threshold: <b id="vImpact">4.0</b> g
+      <input type="range" id="impact" min="1.5" max="10" step="0.5" value="4">
+    </label>
+
+    <label>Min speed before impact: <b id="vSpeed">30</b> km/h
+      <input type="range" id="minSpeed" min="10" max="80" step="5" value="30">
+    </label>
+
+    <label>Speed must fall below: <b id="vAfter">10</b> km/h
+      <input type="range" id="afterSpeed" min="0" max="30" step="1" value="10">
+    </label>
+
+    <label><input type="checkbox" id="demo"> Demo mode (ignore GPS speed checks)</label>
+  </section>
+
+  <section>
+    <strong>Offline / SMS fallback</strong>
+    <label>Dispatcher phone number
+      <input type="text" id="phone" value="+213" inputmode="tel">
+    </label>
+    <button id="smsBtn">Open SMS with alert text</button>
+  </section>
+
+  <section>
+    <strong>Data log</strong>
+    <div>
+      <button id="csv">Download CSV</button>
+      <button id="clear">Clear</button>
+      <span id="rows">0 rows</span>
+    </div>
+    <div id="log"></div>
+  </section>
+
+  <div id="drive" hidden>
+    <div>Crash monitoring active</div>
+    <div class="big" id="driveSpd">– km/h</div>
+    <div id="driveState">watching</div>
+    <button id="driveExit">Exit driving mode</button>
+  </div>
+
+  <script>
+    // Small helper so we do not repeat document.getElementById everywhere.
+    const $ = (id) => document.getElementById(id);
+
+    // Tuning values used by the detection logic.
+    const cfg = () => ({
+      impactG: +$('impact').value,
+      minSpeedKmh: +$('minSpeed').value,
+      afterSpeedKmh: +$('afterSpeed').value,
+      demo: $('demo').checked,
+      freeFallG: 0.35,
+      freeFallMs: 80,
+      freeFallWindowMs: 1500,
+      confirmDelayMs: 3000
+    });
+
+    for (const [id, out] of [['impact', 'vImpact'], ['minSpeed', 'vSpeed'], ['afterSpeed', 'vAfter']]) {
+      $(id).addEventListener('input', () => $(out).textContent = $(id).value);
+    }
+
+    // We keep the latest GPS reading and a short history so we can judge if the phone was moving.
+    let running = false;
+    let lastGps = { speedKmh: null, lat: null, lon: null, t: 0 };
+    let speedHistory = [];
+    let gHistory = [];
+    let freeFallStart = null;
+    let lastFreeFallEnd = 0;
+    let lastImpactAt = 0;
+    let pending = false;
+    let countdownTimer = null;
+    const rows = [];
+    const MAX_ROWS = 60000;
+
+    function log(message) {
+      const el = $('log');
+      el.textContent += new Date().toLocaleTimeString() + '  ' + message + '\n';
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function setState(stateText) {
+      $('state').textContent = stateText;
+      $('driveState').textContent = stateText;
+    }
+
+    // Screen Wake Lock is optional, but the user requirement says we must keep the screen awake.
+    let wakeLock = null;
+
+    async function keepAwake() {
+      try {
+        if ('wakeLock' in navigator) {
+          wakeLock = await navigator.wakeLock.request('screen');
+          $('wake').textContent = 'yes';
+          wakeLock.addEventListener('release', () => $('wake').textContent = 'no');
+        } else {
+          $('wake').textContent = 'not supported';
+          log('Wake Lock not supported: turn off auto-lock in phone settings');
+        }
+      } catch (error) {
+        $('wake').textContent = 'no';
+        log('Wake Lock: ' + error.message);
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (running && document.visibilityState === 'visible') {
+        keepAwake();
+      }
+    });
+
+    function enterDrivingMode() {
+      if (!running) {
+        log('Press Start sensors first');
+        return;
+      }
+      $('drive').hidden = false;
+    }
+
+    function exitDrivingMode() {
+      $('drive').hidden = true;
+    }
+
+    $('driveBtn').onclick = enterDrivingMode;
+    $('driveExit').onclick = exitDrivingMode;
+
+    // Reason panel: show a check mark or cross for each rule.
+    const CHECK_NAMES = {
+      c1: '1. Hard impact',
+      c2: '2. Not a dropped phone',
+      c3: '3. Was driving before',
+      c4: '4. Vehicle stopped after'
+    };
+
+    function check(id, ok, text) {
+      $(id).textContent = (ok ? '✓ ' : '✗ ') + text;
+    }
+
+    function resetChecks() {
+      for (const key in CHECK_NAMES) {
+        $(key).textContent = '– ' + CHECK_NAMES[key];
+      }
+    }
+
+    // Keep this stub to match the backend contract. The real app can replace it later.
+    function onCrash(data) {
+      log('onCrash() called: ' + JSON.stringify(data));
+      setState('ALERT SENT');
+    }
+
+    // HTTPS check: phone sensors need HTTPS, except localhost.
+    function showSecureContextWarning() {
+      const host = location.hostname;
+      const allowedLocal = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+      if (location.protocol !== 'https:' && !allowedLocal) {
+        $('httpsWarning').classList.add('show');
+      }
+    }
+
+    showSecureContextWarning();
+
+    // Main sensor start function.
+    async function start() {
+      const host = location.hostname;
+      const allowedLocal = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+
+      if (location.protocol !== 'https:' && !allowedLocal) {
+        log('Sensors require HTTPS. Open this page over HTTPS or localhost.');
+        return;
+      }
+
+      // iPhone requires permission granted by user tap.
+      if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function') {
+        const result = await DeviceMotionEvent.requestPermission();
+        if (result !== 'granted') {
+          log('Motion permission refused');
+          return;
+        }
+      }
+
+      window.addEventListener('devicemotion', onMotion);
+
+      if ('geolocation' in navigator) {
+        navigator.geolocation.watchPosition(
+          (position) => {
+            const speedKmh = position.coords.speed == null ? null : position.coords.speed * 3.6;
+            lastGps = {
+              speedKmh,
+              lat: position.coords.latitude,
+              lon: position.coords.longitude,
+              t: Date.now()
+            };
+
+            if (speedKmh != null) {
+              speedHistory.push({ t: Date.now(), kmh: speedKmh });
+              speedHistory = speedHistory.filter((s) => Date.now() - s.t < 15000);
+            }
+
+            $('spd').textContent = speedKmh == null ? '– km/h' : speedKmh.toFixed(0) + ' km/h';
+            $('driveSpd').textContent = $('spd').textContent;
+          },
+          (error) => log('GPS: ' + error.message),
+          { enableHighAccuracy: true, maximumAge: 0 }
+        );
+      } else {
+        log('No GPS on this device');
+      }
+
+      running = true;
+      setState('watching');
+      $('start').disabled = true;
+      log('Sensors started');
+      keepAwake();
+    }
+
+    // This runs for every motion sample. It stores the sample and checks whether it looks like a crash.
+    function onMotion(event) {
+      const motion = event.accelerationIncludingGravity;
+      if (!motion) return;
+
+      const now = Date.now();
+      const g = Math.sqrt((motion.x || 0) ** 2 + (motion.y || 0) ** 2 + (motion.z || 0) ** 2) / 9.81;
+
+      $('g').textContent = g.toFixed(1) + ' g';
+      gHistory.push({ t: now, g });
+      gHistory = gHistory.filter((sample) => now - sample.t < 5000);
+      $('peak').textContent = Math.max(...gHistory.map((sample) => sample.g), 0).toFixed(1) + ' g';
+
+      if (rows.length < MAX_ROWS) {
+        rows.push([
+          now,
+          (motion.x || 0).toFixed(2),
+          (motion.y || 0).toFixed(2),
+          (motion.z || 0).toFixed(2),
+          g.toFixed(3),
+          lastGps.speedKmh == null ? '' : lastGps.speedKmh.toFixed(1),
+          ''
+        ]);
+
+        if (rows.length % 50 === 0) {
+          $('rows').textContent = rows.length + ' rows';
+        }
+      }
+
+      detect(now, g);
+    }
+
+    // Detection rules: impact, free-fall filter, speed before, speed after.
+    function detect(now, g) {
+      const c = cfg();
+
+      // Free-fall: if the phone was in the air, ignore a crash that happened immediately after.
+      if (g < c.freeFallG) {
+        if (freeFallStart === null) freeFallStart = now;
+      } else if (freeFallStart !== null) {
+        if (now - freeFallStart >= c.freeFallMs) lastFreeFallEnd = now;
+        freeFallStart = null;
+      }
+
+      // Only one impact is processed per 10 seconds.
+      if (g >= c.impactG && !pending && now - lastImpactAt > 10000) {
+        lastImpactAt = now;
+        resetChecks();
+
+        check('c1', true, 'Hard impact: ' + g.toFixed(1) + ' g (limit ' + c.impactG + ' g)');
+
+        if (now - lastFreeFallEnd < c.freeFallWindowMs) {
+          check('c2', false, 'Phone was in free-fall just before: it was dropped');
+          mark('FILTERED: free-fall before hit (dropped phone)');
+          return;
+        }
+
+        check('c2', true, 'No free-fall before the hit');
+        mark('IMPACT ' + g.toFixed(1) + ' g – waiting ' + c.confirmDelayMs / 1000 + ' s');
+
+        pending = true;
+        setState('impact – checking speed');
+
+        // Look back 6 seconds for speed before impact.
+        const speedBefore = Math.max(0, ...speedHistory.filter((s) => now - s.t < 6000).map((s) => s.kmh));
+        setTimeout(() => confirmCrash(speedBefore, g), c.confirmDelayMs);
+      }
+    }
+
+    function confirmCrash(speedBefore, peakG) {
+      const c = cfg();
+      pending = false;
+
+      const speedNow = lastGps.speedKmh == null ? 0 : lastGps.speedKmh;
+      const wasDriving = c.demo || speedBefore >= c.minSpeedKmh;
+      const stopped = c.demo || speedNow <= c.afterSpeedKmh;
+      const demoNote = c.demo ? ' (demo mode: not required)' : '';
+
+      check('c3', wasDriving, 'Speed before: ' + speedBefore.toFixed(0) + ' km/h (needs ' + c.minSpeedKmh + '+)' + demoNote);
+      check('c4', stopped, 'Speed now: ' + speedNow.toFixed(0) + ' km/h (needs ' + c.afterSpeedKmh + ' or less)' + demoNote);
+
+      if (c.demo || (wasDriving && stopped)) {
+        mark('CONFIRMED (before ' + speedBefore.toFixed(0) + ', now ' + speedNow.toFixed(0) + ' km/h)');
+        startCountdown({
+          ts: new Date().toISOString(),
+          lat: lastGps.lat,
+          lon: lastGps.lon,
+          peakG: +peakG.toFixed(1),
+          speedBeforeKmh: Math.round(speedBefore),
+          speedAfterKmh: Math.round(speedNow)
+        });
+      } else {
+        mark('REJECTED: no real speed drop (before ' + speedBefore.toFixed(0) + ', now ' + speedNow.toFixed(0) + ')');
+        setState('watching');
+      }
+    }
+
+    function startCountdown(details) {
+      exitDrivingMode();
+      window.scrollTo(0, 0);
+
+      let n = 10;
+      $('countdown').hidden = false;
+      $('count').textContent = n;
+      setState('countdown');
+
+      countdownTimer = setInterval(() => {
+        n -= 1;
+        $('count').textContent = n;
+
+        if (n <= 0) {
+          clearInterval(countdownTimer);
+          $('countdown').hidden = true;
+          sendAlert(details);
+        }
+      }, 1000);
+    }
+
+    $('ok').onclick = () => {
+      clearInterval(countdownTimer);
+      $('countdown').hidden = true;
+      mark('CANCELLED by user');
+      setState('watching');
+    };
+
+    function sendAlert(details) {
+      const data = {
+        ts: new Date().toISOString(),
+        lat: lastGps.lat,
+        lon: lastGps.lon,
+        ...details
+      };
+
+      onCrash(data);
+
+      if (!navigator.onLine) {
+        log('Offline – opening SMS');
+        openSms(data);
+      }
+    }
+
+    // Message format required by the SMS parser. Keep the format in one place.
+    function smsText(d) {
+      return `CRASH|${d.lat ?? ''}|${d.lon ?? ''}|g=${d.peakG ?? ''}|v=${d.speedBeforeKmh ?? ''}|${new Date().toISOString().slice(11, 19)}`;
+    }
+
+    function openSms(details) {
+      const number = $('phone').value.replace(/\s/g, '');
+      const body = encodeURIComponent(smsText(details));
+      location.href = 'sms:' + number + '?body=' + body;
+    }
+
+    $('smsBtn').onclick = () => openSms({
+      lat: lastGps.lat,
+      lon: lastGps.lon,
+      peakG: 0,
+      speedBeforeKmh: 0
+    });
+
+    // CSV export and log memory.
+    function mark(label) {
+      log(label);
+      if (rows.length) rows[rows.length - 1][6] = label;
+    }
+
+    $('csv').onclick = () => {
+      const header = 'time_ms,ax,ay,az,g,speed_kmh,event\n';
+      const blob = new Blob([header + rows.map((row) => row.join(',')).join('\n')], { type: 'text/csv' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'sensor_log_' + Date.now() + '.csv';
+      a.click();
+    };
+
+    $('clear').onclick = () => {
+      rows.length = 0;
+      $('rows').textContent = '0 rows';
+      $('log').textContent = '';
+    };
+
+    // Simulate crash button: use the same logic as a real crash, but force Demo mode for this run.
+    $('start').onclick = start;
+    $('sim').onclick = () => {
+      mark('SIMULATED crash');
+      lastImpactAt = 0;
+      pending = false;
+      lastFreeFallEnd = 0;
+
+      const previousDemo = $('demo').checked;
+      $('demo').checked = true;
+      detect(Date.now(), cfg().impactG + 1);
+
+      setTimeout(() => {
+        $('demo').checked = previousDemo;
+      }, cfg().confirmDelayMs + 200);
+    };
+  </script>
+</body>
 </html>

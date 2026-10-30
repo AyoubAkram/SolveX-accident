@@ -88,8 +88,9 @@
         <button data-preset="critical">Critical<small>100 km/h + rollover</small></button>
       </div>
     </div>
+    <button id="enableSensors" class="btn secondary">Enable motion detection</button>
     <button id="simulate" class="sos">SIMULATE<br>CRASH</button>
-    <p class="center" style="font-size:13px">The real sensor detector will call the same function later.</p>
+    <p class="center" style="font-size:13px">The motion detector calls the same crash flow used by the simulator.</p>
   </section>
 
   <!-- COUNTDOWN -->
@@ -148,6 +149,12 @@ const PRESETS = {
   minor:    { impact_g: 4,  speed_before: 30,  rollover: false },
   serious:  { impact_g: 9,  speed_before: 70,  rollover: false },
   critical: { impact_g: 16, speed_before: 100, rollover: true  },
+};
+const SENSOR = {
+  minImpactG: 3.2,
+  severeImpactG: 6.2,
+  minSpeedKmh: 18,
+  cooldownMs: 8000,
 };
 const STATUS_UI = {
   received:   { dot: "",      text: "Alert received",       sub: "Waiting for a dispatcher to pick it up." },
@@ -215,6 +222,65 @@ $("presets").addEventListener("click", (e) => {
 //    onCrash({ source: "sensor", impact_g, rollover, speed_before })
 // ============================================================
 let pending = null, tick = null, alertId = null, poll = null;
+let sensorEnabled = false;
+let lastCrashTriggerAt = 0;
+
+function currentSpeedKmh() {
+  if (!lastPos) return null;
+  if (lastPos.speed != null) return lastPos.speed * 3.6;
+  return null;
+}
+
+async function startMotionDetector() {
+  if (sensorEnabled) return;
+  if (!("DeviceMotionEvent" in window)) {
+    toast("This device does not report motion events");
+    return;
+  }
+
+  try {
+    if (typeof DeviceMotionEvent.requestPermission === "function") {
+      const granted = await DeviceMotionEvent.requestPermission();
+      if (granted !== "granted") {
+        toast("Motion permission was not granted");
+        return;
+      }
+    }
+  } catch (err) {
+    toast("Motion permission unavailable");
+    return;
+  }
+
+  sensorEnabled = true;
+  window.addEventListener("devicemotion", handleMotionEvent, { passive: true });
+  toast("Motion detection active");
+}
+
+function handleMotionEvent(event) {
+  const accel = event?.accelerationIncludingGravity;
+  if (!accel) return;
+
+  const g = Math.sqrt((accel.x || 0) ** 2 + (accel.y || 0) ** 2 + (accel.z || 0) ** 2) / 9.81;
+  if (g < 1.6) return;
+
+  const now = Date.now();
+  const speed = currentSpeedKmh();
+  const severeImpact = g >= SENSOR.severeImpactG;
+  const movingVehicle = speed != null && speed >= SENSOR.minSpeedKmh;
+  const likelyCrash = severeImpact || (g >= SENSOR.minImpactG && movingVehicle);
+
+  if (!likelyCrash || now - lastCrashTriggerAt < SENSOR.cooldownMs) return;
+
+  lastCrashTriggerAt = now;
+  const body = {
+    source: "sensor",
+    impact_g: Number(g.toFixed(2)),
+    speed_before: speed == null ? null : Number(speed.toFixed(0)),
+    rollover: Math.abs(accel.z || 0) > 15 || Math.abs(accel.x || 0) > 15,
+  };
+  toast("Crash detected by motion sensor");
+  onCrash(body);
+}
 
 function onCrash(event) {
   if (pending) return;                       // already handling one
@@ -300,6 +366,7 @@ $("sendDetails").onclick = async () => {
 };
 
 // ---------- wiring ----------
+$("enableSensors").onclick = startMotionDetector;
 $("simulate").onclick = () => onCrash({ source: "simulated", ...PRESETS[preset] });
 $("ok").onclick = cancelCountdown;
 $("sendnow").onclick = () => { clearInterval(tick); sendAlert(); };
