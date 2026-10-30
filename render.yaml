@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: solvex-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: SOLVEX_MONGODB_URI
+        sync: false
+      - key: SOLVEX_ALLOWED_ORIGINS
+        sync: false

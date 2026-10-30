@@ -14,10 +14,16 @@ so PowerShell script activation is not required:
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+((Get-Content .env) -replace '^SOLVEX_CLIENT_KEYS=.*$', 'SOLVEX_CLIENT_KEYS=') | Set-Content -Encoding utf8 .env
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 mongosh "mongodb://localhost:27017/alert_system" .\db\init.js
+$env:SOLVEX_CLIENT_KEYS = ""
 .\.venv\Scripts\python.exe -m uvicorn main:app --reload --env-file .env --host 127.0.0.1 --port 8000
 ```
+
+The local `.env` command above disables request authentication so the browser
+can send demo alerts. Keep this API bound to `127.0.0.1`; do not use this
+setting for a public deployment.
 
 The MongoDB setup command creates or updates the collections, validators, and
 indexes. The API defaults to
@@ -40,6 +46,11 @@ Keep the server terminal open. Open these URLs:
 - Unified victim and crash detector: <http://127.0.0.1:8000/victim/>
 - API reference: <http://127.0.0.1:8000/api-docs>
 - Health check: <http://127.0.0.1:8000/health>
+
+On the local victim page, use **Simulate crash (test)** to create a clearly
+marked synthetic alert at your current GPS location. Allow browser location
+access when prompted. The button stays visible elsewhere but only sends a test
+alert on localhost.
 
 The root URL redirects to the dashboard. `/docs` also redirects to the
 dashboard; use `/api-docs` for the Swagger API reference.
@@ -143,18 +154,41 @@ connection at startup, and serves both front ends from the same origin.
 A `workers.dev` static page does not run this Python/FastAPI application. The
 reported `404` for `POST /alerts` means the request reached the static site
 host, but that host has no `/alerts` API route. Deploy the FastAPI app and
-MongoDB separately, then set `window.SOLVEX_API_BASE_URL` in
-`static/shared/api-config.js` to the FastAPI HTTPS origin (for example
-`https://api.example.com`) and redeploy the complete `static/` directory,
-including `shared/api-config.js`. Leave the setting empty for local
-same-origin development.
+MongoDB separately. Production pages are configured to call the Render API;
+if your API uses a different HTTPS origin, update
+`window.SOLVEX_API_BASE_URL` in `static/shared/api-config.js` and redeploy the
+complete `static/` directory, including `shared/api-config.js`. Local
+same-origin development is preserved.
 
-On the API host, set `SOLVEX_ALLOWED_ORIGINS` to the exact origin, such as
-`https://YOUR-WORKER.workers.dev`. Do not configure `SOLVEX_CLIENT_KEYS` for the
-static browser clients: they cannot safely sign requests because a secret in
-browser code is public. Production use needs an authenticated trusted proxy or
-an appropriate user/device authentication flow. Do not put an unauthenticated
-API on the public internet.
+For a hackathon deployment, this repository includes a Render Blueprint in
+`render.yaml`. Push the repository to GitHub, create a Render Blueprint from
+it, and provide these values when prompted:
+
+1. `SOLVEX_MONGODB_URI`: a MongoDB Atlas connection URI (usually starts with
+   `mongodb+srv://`) for a database the API can reach. The local development
+   value `mongodb://localhost:27017/alert_system` will not work on Render:
+   `localhost` there is the Render service itself, not your computer. Configure
+   Atlas network access for the API host; do not expose database credentials
+   in frontend files or commit them to the repository.
+2. `SOLVEX_ALLOWED_ORIGINS`: the exact Worker origin, e.g.
+   `https://YOUR-WORKER.workers.dev` (no path or trailing slash).
+3. After Render deploys, open its service URL plus `/health` and confirm it
+   returns `{"ok":true}`.
+4. The production static pages are configured to use
+   `https://solvex-api.onrender.com` automatically (local pages keep using
+   their own origin). If Render assigns a different service URL, update the
+   production URL in `static/shared/api-config.js` to match, then redeploy the
+   complete `static/` directory to the Worker. The API must be deployed and
+   healthy before the Worker can submit alerts.
+
+The Render free plan may sleep when idle, so the first request can be delayed.
+For a short hackathon demo, leave `SOLVEX_CLIENT_KEYS` unset so the static
+browser pages can post alerts. This leaves mutation endpoints publicly
+accessible; use only synthetic demo data and do not treat CORS as
+authentication. Never use this setup for real emergency traffic. A public
+deployment with real users needs a trusted authenticated proxy or a proper
+user/device authentication flow; putting signing secrets in browser JavaScript
+is not safe.
 
 ## Security configuration and deployment limits
 

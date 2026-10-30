@@ -301,12 +301,32 @@ def test_details_update_and_static():
         assert 'id="sensorCard"' in victim_page.text
         assert 'id="countdown"' in victim_page.text
         assert "class SolveXCrashDetector" in victim_page.text
-        assert "confirmDelayMs: 500" in victim_page.text
-        assert "severeImpactG: 4.5" in victim_page.text
-        assert "minSpeedDropKmh: 15" in victim_page.text
+        assert "confirmDelayMs: 300" in victim_page.text
+        assert "impactG: 1.5" in victim_page.text
+        assert "severeImpactG: 3" in victim_page.text
+        assert "minSpeedKmh: 5" in victim_page.text
+        assert "minSpeedDropKmh: 5" in victim_page.text
         assert "Number(qs.get(\"countdown\")) || 3" in victim_page.text
-        assert "Expect more false alarms." in victim_page.text
-        assert 'id="simulate"' not in victim_page.text
+        assert "Expect frequent false alarms." in victim_page.text
+        assert 'id="simulate"' in victim_page.text
+        assert 'id="simulationNote"' in victim_page.text
+        assert 'id="simulate" class="btn small"' in victim_page.text
+        assert 'id="simulationNote" class="center"' in victim_page.text
+        assert 'id="locationStatus"' in victim_page.text
+        assert 'id="requestLocation"' in victim_page.text
+        assert 'if (!["localhost", "127.0.0.1"].includes(location.hostname))' in victim_page.text
+        assert "Uses your current GPS location; location permission is required." in victim_page.text
+        assert 'source: "simulated"' in victim_page.text
+        assert 'detection_reason: "Local test simulation; no real crash detected"' in victim_page.text
+        assert "navigator.geolocation.watchPosition(" in victim_page.text
+        assert "requestLocation();" in victim_page.text
+        assert "lat: lastPos.lat" in victim_page.text
+        assert "lng: lastPos.lng" in victim_page.text
+        assert "Requesting your location. Allow access when the browser asks." in victim_page.text
+        assert 'Location is blocked. Allow it for this site in your browser settings, then try again.' in victim_page.text
+        assert "Waiting for GPS. Allow location access and try again when the GPS badge shows your accuracy." in victim_page.text
+        assert "lat: 0" not in victim_page.text
+        assert "lng: 0" not in victim_page.text
         assert 'id="demoMode"' not in victim_page.text
         assert "DEMO_POS" not in victim_page.text
         assert '<script src="/shared/crash-detector.js"></script>' not in victim_page.text
@@ -319,7 +339,12 @@ def test_details_update_and_static():
         assert '<script src="/shared/api-config.js"></script>' in dashboard_page
         assert 'apiUrl("/hospitals")' in dashboard_page
         assert 'new URL("/ws", API_BASE_URL || location.origin)' in dashboard_page
-        assert client.get("/shared/api-config.js").status_code == 200
+        api_config = client.get("/shared/api-config.js")
+        assert api_config.status_code == 200
+        assert (
+            'window.SOLVEX_API_BASE_URL = isLocalHost ? "" : '
+            '"https://solvex-api.onrender.com";'
+        ) in api_config.text
         assert client.get("/dashboard/vendor/leaflet/leaflet.js").status_code == 200
         assert client.get("/", follow_redirects=False).status_code in (302, 307)
         assert client.get("/docs", follow_redirects=False).status_code in (302, 307)

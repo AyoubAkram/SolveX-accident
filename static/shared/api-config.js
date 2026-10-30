@@ -1,6 +1,5 @@
 "use strict";
 
-// Leave empty when the API and front end share an origin. For a separately
-// hosted FastAPI backend, use its HTTPS origin, for example:
-// window.SOLVEX_API_BASE_URL = "https://api.example.com";
-window.SOLVEX_API_BASE_URL = "";
+// Keep local development same-origin; production static pages use the Render API.
+const isLocalHost = ["localhost", "127.0.0.1"].includes(window.location.hostname);
+window.SOLVEX_API_BASE_URL = isLocalHost ? "" : "https://solvex-api.onrender.com";
