@@ -39,6 +39,12 @@ const schemas = {
       full_name: { bsonType: "string", minLength: 1 },
       password_hash: { bsonType: "string", pattern: "^\\$argon2id\\$" }, // Argon2id only, never plain text
       blood_type: { bsonType: ["string", "null"], enum: [...BLOOD, null] },
+      age: { bsonType: ["int", "null"], minimum: 1, maximum: 120 },
+      medical_conditions: {
+        bsonType: "array",
+        maxItems: 10,
+        items: { bsonType: "string", minLength: 1, maxLength: 300 },
+      },
       medical_consent: { bsonType: "bool" },
       consent_given_at: { bsonType: ["date", "null"] },
       emergency_contacts: { bsonType: "array", maxItems: 3, items: contact }, // max 3
@@ -87,6 +93,7 @@ const schemas = {
     properties: {
       _id: { bsonType: "objectId" },
       id: { bsonType: "string", minLength: 1, maxLength: 64 },
+      user_id: { bsonType: "string", minLength: 1 }, // links authenticated mobile alerts to users._id
       idempotency_key: { bsonType: "string", minLength: 1, maxLength: 128 },
       received_at: { bsonType: ["double", "int", "long"] },
       status: { enum: STATUS },

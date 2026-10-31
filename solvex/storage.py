@@ -1,11 +1,13 @@
 """MongoDB persistence for alert records."""
 
+import hashlib
 import json
 import math
 import os
 import threading
 import time
 from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from pymongo import ASCENDING, DESCENDING, MongoClient, ReturnDocument
@@ -34,6 +36,21 @@ def init_db() -> None:
         client.admin.command("ping")
         database = client.get_default_database()
         alerts = database["alerts"]
+        users = database["users"]
+        sessions = database["user_sessions"]
+        _ensure_alert_user_id_allowed(database)
+        _ensure_user_health_fields_allowed(database)
+        user_indexes = users.index_information()
+        for obsolete_index in ("user_email_unique", "user_id_unique"):
+            if obsolete_index in user_indexes:
+                users.drop_index(obsolete_index)
+        if not any(
+            index.get("key") == [("username", ASCENDING)] and index.get("unique")
+            for index in user_indexes.values()
+        ):
+            users.create_index(
+                [("username", ASCENDING)], unique=True, name="user_username_unique"
+            )
         alerts.create_index([("id", ASCENDING)], unique=True, name="api_alert_id_unique")
         alerts.create_index(
             [("status", ASCENDING), ("received_at", DESCENDING)],
@@ -53,12 +70,80 @@ def init_db() -> None:
             [("location", "2dsphere")],
             name="location_2dsphere",
         )
+        sessions.create_index(
+            [("token_hash", ASCENDING)], unique=True, name="user_session_token_unique"
+        )
+        sessions.create_index(
+            [("expires_at", ASCENDING)], expireAfterSeconds=0, name="user_session_expiry"
+        )
     except PyMongoError:
         client.close()
         raise
 
     _client = client
     _database = database
+
+
+def _ensure_alert_user_id_allowed(database: Database) -> None:
+    """Keep the existing strict alert validator compatible with account-linked alerts."""
+    collections = database.command("listCollections", filter={"name": "alerts"})
+    entries = collections.get("cursor", {}).get("firstBatch", [])
+    if not entries:
+        return
+
+    validator = entries[0].get("options", {}).get("validator", {})
+    schema = validator.get("$jsonSchema")
+    if not isinstance(schema, dict) or schema.get("additionalProperties") is not False:
+        return
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        raise RuntimeError("The alerts MongoDB validator has no JSON Schema properties.")
+    if "user_id" in properties:
+        return
+
+    updated_schema = {**schema, "properties": {
+        **properties,
+        "user_id": {"bsonType": "string", "minLength": 1},
+    }}
+    database.command(
+        "collMod",
+        "alerts",
+        validator={**validator, "$jsonSchema": updated_schema},
+    )
+
+
+def _ensure_user_health_fields_allowed(database: Database) -> None:
+    """Extend a strict existing users validator for optional, consented profile fields."""
+    collections = database.command("listCollections", filter={"name": "users"})
+    entries = collections.get("cursor", {}).get("firstBatch", [])
+    if not entries:
+        return
+
+    validator = entries[0].get("options", {}).get("validator", {})
+    schema = validator.get("$jsonSchema")
+    if not isinstance(schema, dict) or schema.get("additionalProperties") is not False:
+        return
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        raise RuntimeError("The users MongoDB validator has no JSON Schema properties.")
+
+    additions = {
+        "age": {"bsonType": ["int", "null"], "minimum": 1, "maximum": 120},
+        "medical_conditions": {
+            "bsonType": "array",
+            "maxItems": 10,
+            "items": {"bsonType": "string", "minLength": 1, "maxLength": 300},
+        },
+    }
+    if all(field in properties for field in additions):
+        return
+
+    updated_schema = {**schema, "properties": {**properties, **additions}}
+    database.command(
+        "collMod",
+        "users",
+        validator={**validator, "$jsonSchema": updated_schema},
+    )
 
 
 def close_db() -> None:
@@ -73,6 +158,140 @@ def _alerts():
     if _database is None:
         raise RuntimeError("MongoDB storage is not initialized; call init_db() during startup")
     return _database["alerts"]
+
+
+def _users():
+    if _database is None:
+        raise RuntimeError("MongoDB storage is not initialized; call init_db() during startup")
+    return _database["users"]
+
+
+def _user_sessions():
+    if _database is None:
+        raise RuntimeError("MongoDB storage is not initialized; call init_db() during startup")
+    return _database["user_sessions"]
+
+
+def create_user(
+    username: str,
+    full_name: str,
+    password_hash: str,
+    age: int | None,
+    blood_type: str | None,
+    medical_condition: str | None,
+    medical_consent: bool,
+    emergency_contact: dict[str, str] | None,
+    emergency_contact_consent: bool,
+) -> Optional[dict]:
+    """Create an account matching the existing MongoDB users validator."""
+    user = {
+        "username": username,
+        "full_name": full_name,
+        "password_hash": password_hash,
+        "medical_consent": medical_consent,
+        "created_at": datetime.now(timezone.utc),
+    }
+    if medical_consent:
+        if age is None:
+            raise ValueError("Consented medical profiles require an age.")
+        user["age"] = age
+        user["blood_type"] = blood_type
+        user["medical_conditions"] = [medical_condition] if medical_condition else []
+        user["consent_given_at"] = datetime.now(timezone.utc)
+    if emergency_contact_consent:
+        if emergency_contact is None:
+            raise ValueError("Consent for an emergency contact requires contact details.")
+        user["emergency_contacts"] = [emergency_contact]
+    try:
+        result = _users().insert_one(user)
+    except DuplicateKeyError:
+        return None
+    return _public_user_profile({**user, "id": str(result.inserted_id)})
+
+
+def get_user_by_username(username: str) -> Optional[dict]:
+    user = _users().find_one({"username": username})
+    if user:
+        user["id"] = str(user["_id"])
+    return user
+
+
+def get_user_by_id(user_id: str) -> Optional[dict]:
+    from bson import ObjectId
+
+    if not ObjectId.is_valid(user_id):
+        return None
+    user = _users().find_one({"_id": ObjectId(user_id)})
+    if not user:
+        return None
+    return _public_user_profile({**user, "id": str(user["_id"])})
+
+
+def _public_user_profile(user: dict) -> dict:
+    profile = {
+        "id": user["id"],
+        "username": user["username"],
+        "full_name": user["full_name"],
+    }
+    for field in ("blood_type", "emergency_contacts"):
+        if field in user:
+            profile[field] = user[field]
+    return profile
+
+
+def update_user_responder_profile(
+    user_id: str,
+    blood_type: str | None,
+    medical_consent: bool,
+    emergency_contact: dict[str, str] | None,
+    emergency_contact_consent: bool,
+) -> dict:
+    from bson import ObjectId
+
+    if not ObjectId.is_valid(user_id):
+        raise ValueError("Invalid user ID.")
+
+    update: dict = {"$set": {}}
+    if medical_consent:
+        update["$set"]["medical_consent"] = True
+        update["$set"]["blood_type"] = blood_type
+        update["$set"]["consent_given_at"] = datetime.now(timezone.utc)
+    if emergency_contact_consent:
+        if emergency_contact is None:
+            raise ValueError("Emergency-contact consent requires contact details.")
+        update["$set"]["emergency_contacts"] = [emergency_contact]
+
+    user = _users().find_one_and_update(
+        {"_id": ObjectId(user_id)},
+        update,
+        return_document=ReturnDocument.AFTER,
+    )
+    if user is None:
+        raise ValueError("User profile was not found.")
+    return _public_user_profile({**user, "id": str(user["_id"])})
+
+
+def create_user_session(user_id: str, token: str, lifetime_days: int = 30) -> None:
+    _user_sessions().insert_one(
+        {
+            "token_hash": hashlib.sha256(token.encode("utf-8")).hexdigest(),
+            "user_id": user_id,
+            "expires_at": datetime.now(timezone.utc) + timedelta(days=lifetime_days),
+        }
+    )
+
+
+def get_user_for_token(token: str) -> Optional[dict]:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    session = _user_sessions().find_one(
+        {"token_hash": token_hash, "expires_at": {"$gt": datetime.now(timezone.utc)}}
+    )
+    return get_user_by_id(session["user_id"]) if session else None
+
+
+def delete_user_session(token: str) -> None:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    _user_sessions().delete_one({"token_hash": token_hash})
 
 
 def database_ready() -> bool:
@@ -139,6 +358,7 @@ def _insert_alert(
     data_json: str,
     analysis: dict,
     idempotency_key: str | None,
+    user_id: str | None,
 ) -> dict:
     document = {
         "id": alert_id,
@@ -149,6 +369,8 @@ def _insert_alert(
     }
     if idempotency_key is not None:
         document["idempotency_key"] = idempotency_key
+    if user_id is not None:
+        document["user_id"] = user_id
     _alerts().insert_one(document)
     return row_to_alert(document)
 
@@ -159,6 +381,7 @@ def create_alert(
     data_json: str,
     analysis: dict,
     idempotency_key: str | None,
+    user_id: str | None = None,
     deduplication_window_seconds: int = 30,
 ) -> tuple[str, dict]:
     """Atomically check and create an alert within this single-process MVP."""
@@ -175,7 +398,9 @@ def create_alert(
             return "duplicate_device", recent
 
         try:
-            alert = _insert_alert(alert_id, received_at, data_json, analysis, idempotency_key)
+            alert = _insert_alert(
+                alert_id, received_at, data_json, analysis, idempotency_key, user_id
+            )
         except DuplicateKeyError:
             if idempotency_key is None:
                 raise
@@ -268,6 +493,11 @@ def merge_alert_data(alert_id: str, changes: dict, analysis: dict) -> Optional[d
         return_document=ReturnDocument.AFTER,
     )
     return row_to_alert(updated) if updated else None
+
+
+def get_alert_user_id(alert_id: str) -> Optional[str]:
+    document = _alerts().find_one({"id": alert_id}, {"user_id": 1})
+    return document.get("user_id") if document else None
 
 
 def set_analysis(alert_id: str, analysis: dict) -> bool:

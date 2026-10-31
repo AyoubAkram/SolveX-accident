@@ -3,6 +3,7 @@ import json
 import os
 import time
 import uuid
+from datetime import datetime, timezone
 
 TEST_DB_NAME = f"solvex_test_{uuid.uuid4().hex}"
 os.environ["SOLVEX_MONGODB_URI"] = f"mongodb://localhost:27017/{TEST_DB_NAME}"
@@ -14,7 +15,12 @@ from fastapi.testclient import TestClient  # noqa: E402
 from main import app  # noqa: E402
 from solvex.analysis import compute_severity  # noqa: E402
 from solvex.security import create_signature  # noqa: E402
-from solvex.storage import claim_nonce, hit_rate_limit  # noqa: E402
+from solvex.storage import (  # noqa: E402
+    _ensure_alert_user_id_allowed,
+    _ensure_user_health_fields_allowed,
+    claim_nonce,
+    hit_rate_limit,
+)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -95,6 +101,368 @@ def test_validation():
         response = client.post("/alerts", json=sensor_alert)
         assert response.status_code == 201
         assert response.json()["data"]["rollover"] is None
+
+
+def test_mobile_accounts_and_owned_alerts():
+    username = f"driver_{uuid.uuid4().hex[:20]}"
+    other_username = f"other_{uuid.uuid4().hex[:20]}"
+    password = "SafeTestPassphrase123"
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    db = mongo[TEST_DB_NAME]
+    with TestClient(app) as client:
+        db.command(
+            "collMod",
+            "users",
+            validator={
+                "$jsonSchema": {
+                    "bsonType": "object",
+                    "required": [
+                        "username",
+                        "full_name",
+                        "password_hash",
+                        "medical_consent",
+                        "created_at",
+                    ],
+                    "additionalProperties": False,
+                    "properties": {
+                        "_id": {"bsonType": "objectId"},
+                        "username": {"bsonType": "string", "minLength": 3, "maxLength": 40},
+                        "full_name": {"bsonType": "string", "minLength": 1},
+                        "password_hash": {
+                            "bsonType": "string",
+                            "pattern": r"^\$argon2id\$",
+                        },
+                        "blood_type": {
+                            "bsonType": ["string", "null"],
+                            "enum": ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-", None],
+                        },
+                        "medical_consent": {"bsonType": "bool"},
+                        "consent_given_at": {"bsonType": ["date", "null"]},
+                        "emergency_contacts": {
+                            "bsonType": "array",
+                            "maxItems": 3,
+                            "items": {
+                                "bsonType": "object",
+                                "required": ["name", "phone", "relation"],
+                                "additionalProperties": False,
+                                "properties": {
+                                    "name": {"bsonType": "string", "minLength": 1},
+                                    "phone": {"bsonType": "string", "minLength": 5},
+                                    "relation": {"bsonType": "string", "minLength": 1},
+                                },
+                            },
+                        },
+                        "created_at": {"bsonType": "date"},
+                    },
+                }
+            },
+            validationLevel="strict",
+            validationAction="error",
+        )
+        _ensure_user_health_fields_allowed(db)
+        user_schema = db.command(
+            "listCollections", filter={"name": "users"}
+        )["cursor"]["firstBatch"][0]["options"]["validator"]["$jsonSchema"]
+        assert user_schema["properties"]["age"]["minimum"] == 1
+        assert user_schema["properties"]["medical_conditions"]["maxItems"] == 10
+        try:
+            signup = client.post(
+                "/auth/signup",
+                json={
+                    "username": username.upper(),
+                    "full_name": "  Test Driver  ",
+                    "password": password,
+                    "age": 34,
+                    "blood_type": "O+",
+                    "has_medical_condition": True,
+                    "medical_condition": "Asthma",
+                    "medical_consent": True,
+                    "emergency_contact_name": "Sam Driver",
+                    "emergency_contact_phone": "+213555010203",
+                    "emergency_contact_relation": "Sibling",
+                    "emergency_contact_consent": True,
+                },
+            )
+            assert signup.status_code == 201, signup.text
+            account = signup.json()
+            assert account["user"] == {
+                "id": account["user"]["id"],
+                "username": username,
+                "full_name": "Test Driver",
+                "blood_type": "O+",
+                "emergency_contacts": [
+                    {"name": "Sam Driver", "phone": "+213555010203", "relation": "Sibling"}
+                ],
+            }
+
+            stored_user = db["users"].find_one({"username": username})
+            assert set(stored_user) == {
+                "_id",
+                "username",
+                "full_name",
+                "password_hash",
+                "medical_consent",
+                "age",
+                "blood_type",
+                "medical_conditions",
+                "consent_given_at",
+                "emergency_contacts",
+                "created_at",
+            }
+            assert stored_user["password_hash"].startswith("$argon2id$")
+            assert stored_user["password_hash"] != password
+            assert stored_user["medical_consent"] is True
+            assert stored_user["age"] == 34
+            assert stored_user["blood_type"] == "O+"
+            assert stored_user["medical_conditions"] == ["Asthma"]
+            assert stored_user["consent_given_at"] is not None
+            assert stored_user["emergency_contacts"] == [
+                {"name": "Sam Driver", "phone": "+213555010203", "relation": "Sibling"}
+            ]
+
+            incomplete_consent = client.post(
+                "/auth/signup",
+                json={
+                    "username": f"consent_{uuid.uuid4().hex[:16]}",
+                    "full_name": "Consent Check",
+                    "password": password,
+                    "medical_consent": True,
+                },
+            )
+            assert incomplete_consent.status_code == 422
+            missing_contact_fields = client.post(
+                "/auth/signup",
+                json={
+                    "username": f"contact_{uuid.uuid4().hex[:16]}",
+                    "full_name": "Contact Consent Check",
+                    "password": password,
+                    "emergency_contact_consent": True,
+                },
+            )
+            assert missing_contact_fields.status_code == 422
+            unconsented_contact = client.post(
+                "/auth/signup",
+                json={
+                    "username": f"privacy_{uuid.uuid4().hex[:16]}",
+                    "full_name": "Contact Privacy Check",
+                    "password": password,
+                    "emergency_contact_name": "Sam Driver",
+                    "emergency_contact_phone": "+213555010203",
+                    "emergency_contact_relation": "Sibling",
+                    "emergency_contact_consent": False,
+                },
+            )
+            assert unconsented_contact.status_code == 422
+
+            assert client.post(
+                "/auth/signup",
+                json={
+                    "username": username,
+                    "full_name": "Duplicate",
+                    "password": password,
+                },
+            ).status_code == 409
+
+            login = client.post(
+                "/auth/login", json={"username": username, "password": password}
+            )
+            assert login.status_code == 200
+            assert login.json()["user"] == account["user"]
+            token = login.json()["token"]
+            headers = {"Authorization": f"Bearer {token}"}
+            assert client.get("/auth/me", headers=headers).json() == account["user"]
+            assert client.post(
+                "/auth/login", json={"username": username, "password": "wrong"}
+            ).status_code == 401
+            assert client.post(
+                "/alerts",
+                json={**ALERT, "device_id": f"expired-{uuid.uuid4().hex}"},
+                headers={"Authorization": "Bearer expired-token"},
+            ).status_code == 401
+
+            stored_session = db["user_sessions"].find_one(
+                {"user_id": account["user"]["id"]}
+            )
+            assert stored_session["token_hash"] != token
+            alert = client.post(
+                "/alerts",
+                json={**ALERT, "device_id": f"account-{uuid.uuid4().hex}"},
+                headers=headers,
+            )
+            assert alert.status_code == 201
+            alert_id = alert.json()["id"]
+            stored_alert = db["alerts"].find_one({"id": alert_id})
+            assert stored_alert["user_id"] == account["user"]["id"]
+
+            other = client.post(
+                "/auth/signup",
+                json={
+                    "username": other_username,
+                    "full_name": "Other Driver",
+                    "password": password,
+                    "medical_consent": False,
+                },
+            )
+            assert other.status_code == 201, other.text
+            other_user = db["users"].find_one({"username": other_username})
+            assert other_user["medical_consent"] is False
+            assert "age" not in other_user
+            assert "blood_type" not in other_user
+            assert "medical_conditions" not in other_user
+            other = other.json()
+            other_login = client.post(
+                "/auth/login",
+                json={"username": other_username, "password": password},
+            )
+            assert other_login.status_code == 200
+            other_headers = {
+                "Authorization": f"Bearer {other_login.json()['token']}",
+            }
+            profile = client.patch(
+                "/auth/profile",
+                headers=other_headers,
+                json={
+                    "blood_type": "A+",
+                    "medical_consent": True,
+                    "emergency_contact_name": "Alex Driver",
+                    "emergency_contact_phone": "+213555010204",
+                    "emergency_contact_relation": "Parent",
+                    "emergency_contact_consent": True,
+                },
+            )
+            assert profile.status_code == 200, profile.text
+            assert profile.json()["blood_type"] == "A+"
+            assert profile.json()["emergency_contacts"] == [
+                {"name": "Alex Driver", "phone": "+213555010204", "relation": "Parent"}
+            ]
+            updated_profile = db["users"].find_one({"username": other_username})
+            assert updated_profile["blood_type"] == "A+"
+            assert updated_profile["medical_consent"] is True
+            assert updated_profile["emergency_contacts"] == profile.json()["emergency_contacts"]
+            assert client.patch(
+                "/auth/profile",
+                headers={"Authorization": "Bearer invalid"},
+                json={
+                    "emergency_contact_consent": True,
+                    "emergency_contact_name": "Alex",
+                    "emergency_contact_phone": "+213555010204",
+                    "emergency_contact_relation": "Parent",
+                },
+            ).status_code == 401
+            denied = client.patch(
+                f"/alerts/{alert_id}/details",
+                json={"conscious": True},
+                headers={"Authorization": f"Bearer {other['token']}"},
+            )
+            assert denied.status_code == 403
+            assert client.patch(
+                f"/alerts/{alert_id}/details",
+                json={"conscious": True},
+                headers=headers,
+            ).status_code == 200
+
+            assert client.post("/auth/logout", headers=headers).status_code == 204
+            assert client.get("/auth/me", headers=headers).status_code == 401
+        finally:
+            user_ids = [
+                str(user["_id"])
+                for user in db["users"].find(
+                    {"username": {"$in": [username, other_username]}}, {"_id": 1}
+                )
+            ]
+            db["user_sessions"].delete_many({"user_id": {"$in": user_ids}})
+            db["users"].delete_many({"username": {"$in": [username, other_username]}})
+            mongo.close()
+
+
+def test_login_accepts_existing_argon2id_user_schema():
+    username = f"existing_{uuid.uuid4().hex[:16]}"
+    password = "ExistingSchemaPassphrase42"
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    with TestClient(app) as client:
+        db = mongo[TEST_DB_NAME]
+        from solvex.accounts import hash_password
+
+        db["users"].insert_one(
+            {
+                "username": username,
+                "full_name": "Existing User",
+                "password_hash": hash_password(password),
+                "medical_consent": False,
+                "created_at": datetime.now(timezone.utc),
+            }
+        )
+        try:
+            response = client.post(
+                "/auth/login", json={"username": username, "password": password}
+            )
+            assert response.status_code == 200
+            assert response.json()["user"]["username"] == username
+            assert response.json()["user"]["full_name"] == "Existing User"
+        finally:
+            user = db["users"].find_one({"username": username}, {"_id": 1})
+            if user:
+                db["user_sessions"].delete_many({"user_id": str(user["_id"])})
+                db["users"].delete_one({"_id": user["_id"]})
+            mongo.close()
+
+
+def test_strict_alert_validator_accepts_optional_user_owner():
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    db = mongo[TEST_DB_NAME]
+    with TestClient(app):
+        try:
+            db.command(
+                "collMod",
+                "alerts",
+                validator={
+                    "$jsonSchema": {
+                        "bsonType": "object",
+                        "required": ["id", "received_at", "status", "data", "analysis"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "_id": {"bsonType": "objectId"},
+                            "id": {"bsonType": "string"},
+                            "idempotency_key": {"bsonType": "string"},
+                            "received_at": {"bsonType": ["double", "int", "long"]},
+                            "status": {
+                                "enum": ["received", "dispatched", "arrived", "closed"]
+                            },
+                            "data": {"bsonType": "object"},
+                            "analysis": {"bsonType": "object"},
+                        },
+                    }
+                },
+                validationLevel="strict",
+                validationAction="error",
+            )
+            _ensure_alert_user_id_allowed(db)
+            schema = db.command(
+                "listCollections", filter={"name": "alerts"}
+            )["cursor"]["firstBatch"][0]["options"]["validator"]["$jsonSchema"]
+            assert schema["required"] == [
+                "id",
+                "received_at",
+                "status",
+                "data",
+                "analysis",
+            ]
+            assert schema["properties"]["user_id"] == {
+                "bsonType": "string",
+                "minLength": 1,
+            }
+            db["alerts"].insert_one(
+                {
+                    "id": "owned-test-alert",
+                    "user_id": "test-user-id",
+                    "received_at": time.time(),
+                    "status": "received",
+                    "data": {},
+                    "analysis": {},
+                }
+            )
+        finally:
+            mongo.close()
 
 
 def test_idempotency_and_recent_device_deduplication():

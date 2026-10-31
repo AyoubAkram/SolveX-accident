@@ -4,3 +4,4 @@ httpx
 pytest
 pymongo>=4.9,<5
 python-dotenv
+argon2-cffi>=23.1,<26

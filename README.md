@@ -55,6 +55,12 @@ alert on localhost.
 The root URL redirects to the dashboard. `/docs` also redirects to the
 dashboard; use `/api-docs` for the Swagger API reference.
 
+## Expo mobile app
+
+A native Expo version of the victim/crash alert flow is in [`mobile/`](./mobile/).
+See its [setup guide](./mobile/README.md) for running on Android or iPhone and
+connecting it to the local API over your private Wi-Fi network.
+
 To load the fake demo alerts, open a second PowerShell window in the project
 folder and run:
 

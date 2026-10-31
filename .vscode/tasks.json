@@ -1,0 +1,13 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "SolveX API (mobile signup)",
+			"type": "shell",
+			"command": "$env:SOLVEX_CLIENT_KEYS = ''; & .\\.venv\\Scripts\\python.exe -m uvicorn main:app --env-file .env --host 0.0.0.0 --port 8000",
+			"isBackground": true,
+			"problemMatcher": [],
+			"group": "build"
+		}
+	]
+}

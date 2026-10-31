@@ -2,7 +2,7 @@
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 Status = Literal["received", "dispatched", "arrived", "closed"]
 
@@ -40,3 +40,131 @@ class DetailsUpdate(BaseModel):
     bleeding: Optional[bool] = None
     victims: Optional[int] = Field(None, ge=1, le=50)
     heart_rate: Optional[int] = Field(None, ge=20, le=250)
+
+
+class SignupIn(BaseModel):
+    username: str = Field(min_length=3, max_length=40)
+    full_name: str = Field(min_length=1, max_length=120)
+    password: SecretStr = Field(min_length=10, max_length=128)
+    age: Optional[int] = Field(None, ge=1, le=120)
+    blood_type: Optional[
+        Literal["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-", "unknown"]
+    ] = None
+    has_medical_condition: Optional[bool] = None
+    medical_condition: Optional[str] = Field(None, max_length=300)
+    medical_consent: bool = False
+    emergency_contact_name: Optional[str] = Field(None, max_length=80)
+    emergency_contact_phone: Optional[str] = Field(None, min_length=5, max_length=32)
+    emergency_contact_relation: Optional[str] = Field(None, max_length=80)
+    emergency_contact_consent: bool = False
+
+    @field_validator("username", "full_name")
+    @classmethod
+    def trim_text(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Field cannot be blank")
+        return normalized
+
+    @field_validator("medical_condition")
+    @classmethod
+    def trim_medical_condition(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
+
+    @field_validator(
+        "emergency_contact_name",
+        "emergency_contact_phone",
+        "emergency_contact_relation",
+    )
+    @classmethod
+    def trim_emergency_contact_fields(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
+
+    @model_validator(mode="after")
+    def validate_medical_condition(self):
+        if self.medical_consent:
+            if self.age is None or self.blood_type is None or self.has_medical_condition is None:
+                raise ValueError("Age, blood type, and condition status are required with medical consent.")
+            if self.has_medical_condition and not self.medical_condition:
+                raise ValueError("Describe the medical condition or select No.")
+            if not self.has_medical_condition and self.medical_condition:
+                raise ValueError("Medical condition details require Yes.")
+        elif self.age is not None or self.blood_type is not None or self.medical_condition:
+            raise ValueError("Medical profile details require medical consent.")
+
+        contact_fields = (
+            self.emergency_contact_name,
+            self.emergency_contact_phone,
+            self.emergency_contact_relation,
+        )
+        if self.emergency_contact_consent and not all(contact_fields):
+            raise ValueError(
+                "Emergency contact name, phone, and relationship are required when saving the contact."
+            )
+        if not self.emergency_contact_consent and any(contact_fields):
+            raise ValueError("Emergency contact details require emergency-contact consent.")
+        return self
+
+
+class ProfileUpdateIn(BaseModel):
+    blood_type: Optional[
+        Literal["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-", "unknown"]
+    ] = None
+    medical_consent: bool = False
+    emergency_contact_name: Optional[str] = Field(None, max_length=80)
+    emergency_contact_phone: Optional[str] = Field(None, min_length=5, max_length=32)
+    emergency_contact_relation: Optional[str] = Field(None, max_length=80)
+    emergency_contact_consent: bool = False
+
+    @field_validator(
+        "emergency_contact_name",
+        "emergency_contact_phone",
+        "emergency_contact_relation",
+    )
+    @classmethod
+    def trim_profile_contact_fields(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        normalized = value.strip()
+        return normalized or None
+
+    @model_validator(mode="after")
+    def validate_profile_update(self):
+        if self.medical_consent and self.blood_type is None:
+            raise ValueError("Choose a blood type when saving it to your profile.")
+        if not self.medical_consent and self.blood_type is not None:
+            raise ValueError("Saving your blood type requires health-details consent.")
+
+        contact_fields = (
+            self.emergency_contact_name,
+            self.emergency_contact_phone,
+            self.emergency_contact_relation,
+        )
+        if self.emergency_contact_consent and not all(contact_fields):
+            raise ValueError(
+                "Emergency contact name, phone, and relationship are required when saving the contact."
+            )
+        if not self.emergency_contact_consent and any(contact_fields):
+            raise ValueError("Saving emergency contact details requires contact-sharing consent.")
+        if not self.medical_consent and not self.emergency_contact_consent:
+            raise ValueError("Select which profile details you consent to save.")
+        return self
+
+
+class LoginIn(BaseModel):
+    username: str = Field(min_length=3, max_length=40)
+    password: SecretStr = Field(min_length=1, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def trim_username(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Username cannot be blank")
+        return normalized
