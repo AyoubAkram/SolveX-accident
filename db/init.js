@@ -66,6 +66,7 @@ const schemas = {
       open_24h: { bsonType: "bool" },
       capabilities: { bsonType: "array", uniqueItems: true, items: { bsonType: "string", minLength: 1 } },
       beds_available: { bsonType: "int", minimum: 0 },
+      availability_status: { enum: ["available", "limited", "unavailable", "unknown"] },
       verification_status: { enum: ["unverified", "verified"] },
     },
   },
@@ -320,9 +321,15 @@ const hospitalWrites = hospitals.map((hospital) => ({
         capabilities: hospital.capabilities,
         verification_status: "unverified",
       },
+      $setOnInsert: { availability_status: "unknown" },
     },
     upsert: true,
   },
 }));
 const hospitalResult = db.hospitals.bulkWrite(hospitalWrites, { ordered: true });
 print(`hospital seed complete: ${hospitalResult.upsertedCount} inserted, ${hospitalResult.modifiedCount} updated`);
+const availabilityMigration = db.hospitals.updateMany(
+  { availability_status: { $exists: false } },
+  { $set: { availability_status: "unknown" } },
+);
+print(`hospital availability initialized: ${availabilityMigration.modifiedCount} set to unknown`);

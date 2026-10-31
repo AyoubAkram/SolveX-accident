@@ -4,54 +4,31 @@ import logging
 import time
 import uuid
 
-from fastapi import (
-    APIRouter,
-    Depends,
-    Header,
-    HTTPException,
-    Request,
-    Response,
-    WebSocket,
-    WebSocketDisconnect,
-)
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
+from solvex.contracts import AlertIn, DetailsUpdate, HospitalSmsRequest, StatusUpdate
 from solvex.analysis import compute_severity, recommend_hospitals
-from solvex.accounts import create_session_token, hash_password, verify_password
-from solvex.contracts import (
-    AlertIn,
-    DetailsUpdate,
-    LoginIn,
-    ProfileUpdateIn,
-    SignupIn,
-    StatusUpdate,
-)
 from solvex.realtime import hub
-from solvex.security import Principal, authenticate_request, load_client_keys, require_role
+from solvex.routing import RouteUnavailable, nearest_hospital_route
+from solvex.security import require_role
+from solvex.sms_gateway import claim_sms_attempt, mark_sms_delivered, send_twilio_sms
 from solvex.storage import (
     create_alert as persist_alert,
-    create_user,
-    create_user_session,
-    delete_user_session,
+    get_hospital_for_sms,
     get_alert,
-    get_alert_user_id,
-    get_user_by_username,
-    get_user_for_token,
-    hit_rate_limit,
     list_hospitals,
     list_alerts,
     merge_alert_data,
     transition_status,
-    update_user_responder_profile,
     database_ready,
+    hit_rate_limit,
 )
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-
-UserOrDevice = dict[str, str] | Principal | None
 
 ALLOWED_NEXT = {
     "received": {"dispatched", "closed"},
@@ -66,80 +43,6 @@ SWAGGER_DARK = """<style>
   .swagger-ui .microlight { filter: invert(100%) hue-rotate(180deg); }
   .swagger-ui .topbar { display: none; }
 </style>"""
-
-
-def _public_user(user: dict) -> dict:
-    public_user = {
-        "id": user["id"],
-        "username": user["username"],
-        "full_name": user["full_name"],
-    }
-    for field in ("blood_type", "emergency_contacts"):
-        if field in user:
-            public_user[field] = user[field]
-    return public_user
-
-
-def _session_token(authorization: str | None) -> str:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(401, detail={"code": "authentication_required", "message": "Sign in to continue."})
-    token = authorization[7:].strip()
-    if not token:
-        raise HTTPException(401, detail={"code": "authentication_required", "message": "Sign in to continue."})
-    return token
-
-
-def _limit_auth_requests(request: Request, action: str) -> None:
-    client_ip = request.client.host if request.client else "unknown"
-    retry_after = hit_rate_limit(f"auth:{action}:{client_ip}", 10, 60)
-    if retry_after:
-        raise HTTPException(
-            429,
-            detail={"code": "rate_limit_exceeded", "message": "Too many attempts. Try again shortly."},
-            headers={"Retry-After": str(retry_after)},
-        )
-
-
-async def require_authenticated_user(
-    authorization: str | None = Header(default=None),
-) -> dict[str, str]:
-    token = _session_token(authorization)
-    user = await run_in_threadpool(get_user_for_token, token)
-    if user is None:
-        raise HTTPException(401, detail={"code": "invalid_session", "message": "Your session has expired. Sign in again."})
-    return _public_user(user)
-
-
-async def _authenticate_device_or_user(
-    request: Request,
-    allowed_roles: tuple[str, ...],
-) -> UserOrDevice:
-    authorization = request.headers.get("authorization", "")
-    if authorization.startswith("Bearer "):
-        token = authorization[7:].strip()
-        if token:
-            user = await run_in_threadpool(get_user_for_token, token)
-            if user:
-                return {
-                    "user_id": user["id"],
-                    "username": user["username"],
-                    "full_name": user["full_name"],
-                }
-        raise HTTPException(
-            401,
-            detail={"code": "invalid_session", "message": "Your session has expired. Sign in again."},
-        )
-    if not load_client_keys():
-        return None
-    return await authenticate_request(request, allowed_roles)
-
-
-async def require_device_or_user(request: Request) -> UserOrDevice:
-    return await _authenticate_device_or_user(request, ("device", "gateway"))
-
-
-async def require_alert_mutator(request: Request) -> UserOrDevice:
-    return await _authenticate_device_or_user(request, ("device", "gateway", "operator"))
 
 
 @router.get("/", include_in_schema=False)
@@ -168,103 +71,14 @@ async def health():
     return {"ok": True}
 
 
-@router.post("/auth/signup", status_code=201)
-async def signup(payload: SignupIn, request: Request):
-    _limit_auth_requests(request, "signup")
-    password = payload.password.get_secret_value()
-    password_hash = await run_in_threadpool(hash_password, password)
-    user = await run_in_threadpool(
-        create_user,
-        payload.username.lower(),
-        payload.full_name,
-        password_hash,
-        payload.age,
-        None
-        if payload.blood_type in (None, "unknown")
-        else payload.blood_type,
-        payload.medical_condition if payload.has_medical_condition else None,
-        payload.medical_consent,
-        {
-            "name": payload.emergency_contact_name,
-            "phone": payload.emergency_contact_phone,
-            "relation": payload.emergency_contact_relation,
-        }
-        if payload.emergency_contact_consent
-        else None,
-        payload.emergency_contact_consent,
-    )
-    if user is None:
-        raise HTTPException(
-            409,
-            detail={"code": "username_registered", "message": "That username is already taken."},
-        )
-    token = create_session_token()
-    await run_in_threadpool(create_user_session, user["id"], token)
-    return {"token": token, "user": user}
-
-
-@router.post("/auth/login")
-async def login(payload: LoginIn, request: Request):
-    _limit_auth_requests(request, "login")
-    user = await run_in_threadpool(get_user_by_username, payload.username)
-    password = payload.password.get_secret_value()
-    password_matches = await run_in_threadpool(
-        verify_password,
-        password,
-        user["password_hash"] if user else "",
-    )
-    if not user or not password_matches:
-        raise HTTPException(
-            401,
-            detail={"code": "invalid_credentials", "message": "Username or password is incorrect."},
-        )
-    token = create_session_token()
-    await run_in_threadpool(create_user_session, user["id"], token)
-    return {"token": token, "user": _public_user(user)}
-
-
-@router.get("/auth/me")
-async def current_user(user: dict[str, str] = Depends(require_authenticated_user)):
-    return user
-
-
-@router.patch("/auth/profile")
-async def update_responder_profile(
-    payload: ProfileUpdateIn,
-    user: dict[str, str] = Depends(require_authenticated_user),
-):
-    profile = await run_in_threadpool(
-        update_user_responder_profile,
-        user["id"],
-        None if payload.blood_type == "unknown" else payload.blood_type,
-        payload.medical_consent,
-        {
-            "name": payload.emergency_contact_name,
-            "phone": payload.emergency_contact_phone,
-            "relation": payload.emergency_contact_relation,
-        }
-        if payload.emergency_contact_consent
-        else None,
-        payload.emergency_contact_consent,
-    )
-    return _public_user(profile)
-
-
-@router.post("/auth/logout", status_code=204)
-async def logout(authorization: str | None = Header(default=None)):
-    token = _session_token(authorization)
-    await run_in_threadpool(delete_user_session, token)
-    return Response(status_code=204)
-
-
 @router.post(
     "/alerts",
     status_code=201,
+    dependencies=[Depends(require_role("device", "gateway"))],
 )
 async def create_alert(
     payload: AlertIn,
     response: Response,
-    principal: UserOrDevice = Depends(require_device_or_user),
     idempotency_key: str | None = Header(
         default=None, alias="Idempotency-Key", min_length=1, max_length=128
     ),
@@ -282,7 +96,6 @@ async def create_alert(
         payload.model_dump_json(),
         analysis,
         idempotency_key,
-        principal["user_id"] if isinstance(principal, dict) else None,
     )
     if result == "idempotent":
         response.status_code = 200
@@ -315,6 +128,68 @@ async def hospitals():
     return await run_in_threadpool(list_hospitals)
 
 
+@router.get("/routing/nearest-hospital")
+async def road_route_to_nearest_hospital(
+    request: Request,
+    lat: float = Query(ge=-90, le=90),
+    lng: float = Query(ge=-180, le=180),
+):
+    client_ip = request.client.host if request.client else "unknown"
+    retry_after = hit_rate_limit(f"routing:{client_ip}", limit=30, window_seconds=60)
+    if retry_after:
+        raise HTTPException(429, "Too many routing requests.", headers={"Retry-After": str(retry_after)})
+    try:
+        hospitals = await run_in_threadpool(list_hospitals)
+        return await nearest_hospital_route(lat, lng, hospitals)
+    except RouteUnavailable as exc:
+        logger.warning("Road route unavailable: %s", exc)
+        raise HTTPException(502, "Road route unavailable from the configured routing provider.") from exc
+
+
+@router.post(
+    "/api/send-sms",
+    dependencies=[Depends(require_role("device", "gateway"))],
+)
+async def send_hospital_sms(payload: HospitalSmsRequest, request: Request):
+    client_ip = request.client.host if request.client else "unknown"
+    retry_after = hit_rate_limit(f"sms:{client_ip}", limit=30, window_seconds=60)
+    if retry_after:
+        raise HTTPException(
+            429,
+            "Too many hospital SMS attempts.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    alert = await run_in_threadpool(get_alert, payload.alert_id)
+    if not alert:
+        raise HTTPException(404, "Alert not found")
+
+    hospital = await run_in_threadpool(get_hospital_for_sms, payload.hospital_name)
+    if not hospital or hospital["verification_status"] != "verified":
+        raise HTTPException(403, "SMS destinations must be verified hospitals.")
+    if hospital["availability_status"] not in {"available", "limited"}:
+        raise HTTPException(409, "Hospital availability is not confirmed.")
+    if not hospital["phone"] or hospital["phone"] != payload.phone:
+        raise HTTPException(422, "The phone number does not match the hospital record.")
+
+    cooldown_result = claim_sms_attempt(payload.alert_id, payload.phone)
+    if cooldown_result == "delivered":
+        raise HTTPException(409, "An SMS was already accepted for this alert.")
+    if cooldown_result == "cooldown":
+        raise HTTPException(429, "An SMS attempt for this hospital is within the 60-second cooldown.")
+
+    latitude = alert["data"]["lat"]
+    longitude = alert["data"]["lng"]
+    message = (
+        f"SolveX accident alert {payload.alert_id}. "
+        f"Location: https://maps.google.com/?q={latitude},{longitude}. "
+        f"Approx. {payload.road_km:.1f} km from {hospital['name']}."
+    )
+    await run_in_threadpool(send_twilio_sms, payload.phone, message)
+    mark_sms_delivered(payload.alert_id)
+    return {"ok": True, "hospital": hospital["name"], "alert_id": payload.alert_id}
+
+
 @router.get("/alerts/{alert_id}")
 async def alert_detail(alert_id: str):
     alert = await run_in_threadpool(get_alert, alert_id)
@@ -341,19 +216,12 @@ async def update_status(alert_id: str, body: StatusUpdate):
 
 @router.patch(
     "/alerts/{alert_id}/details",
+    dependencies=[Depends(require_role("device", "gateway", "operator"))],
 )
-async def update_details(
-    alert_id: str,
-    body: DetailsUpdate,
-    principal: UserOrDevice = Depends(require_alert_mutator),
-):
+async def update_details(alert_id: str, body: DetailsUpdate):
     alert = await run_in_threadpool(get_alert, alert_id)
     if not alert:
         raise HTTPException(404, "Alert not found")
-    if isinstance(principal, dict):
-        owner_id = await run_in_threadpool(get_alert_user_id, alert_id)
-        if owner_id != principal["user_id"]:
-            raise HTTPException(403, "You can only update details for your own alerts.")
     changes = body.model_dump(exclude_none=True)
     if not changes:
         raise HTTPException(422, "No details provided")

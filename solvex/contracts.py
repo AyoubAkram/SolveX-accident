@@ -42,6 +42,13 @@ class DetailsUpdate(BaseModel):
     heart_rate: Optional[int] = Field(None, ge=20, le=250)
 
 
+class HospitalSmsRequest(BaseModel):
+    alert_id: str = Field(min_length=1, max_length=64)
+    hospital_name: str = Field(min_length=1, max_length=200)
+    phone: str = Field(pattern=r"^\+[1-9]\d{7,14}$")
+    road_km: float = Field(ge=0, le=5000)
+
+
 class SignupIn(BaseModel):
     username: str = Field(min_length=3, max_length=40)
     full_name: str = Field(min_length=1, max_length=120)

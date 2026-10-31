@@ -426,7 +426,10 @@ def find_nearest_hospitals(
                     "distanceField": "distance_m",
                     "maxDistance": max_distance_m,
                     "spherical": True,
-                    "query": {"verification_status": "verified"},
+                    "query": {
+                        "verification_status": "verified",
+                        "availability_status": {"$ne": "unavailable"},
+                    },
                 }
             },
             {"$limit": limit},
@@ -445,6 +448,7 @@ def find_nearest_hospitals(
                 "capabilities": hospital["capabilities"],
                 "why": "Nearest verified hospital by straight-line distance; road routing is unavailable.",
                 "verification_status": hospital["verification_status"],
+                "availability_status": hospital.get("availability_status", "unknown"),
             }
         )
     return results
@@ -454,7 +458,14 @@ def list_hospitals() -> list[dict]:
     """Return all seeded hospitals for display, including unverified records."""
     documents = _database["hospitals"].find(
         {},
-        {"name": 1, "location": 1, "capabilities": 1, "verification_status": 1},
+        {
+            "name": 1,
+            "location": 1,
+            "capabilities": 1,
+            "verification_status": 1,
+            "availability_status": 1,
+            "phone": 1,
+        },
     ).sort("name", ASCENDING)
     return [
         {
@@ -463,9 +474,26 @@ def list_hospitals() -> list[dict]:
             "lng": hospital["location"]["coordinates"][0],
             "capabilities": hospital["capabilities"],
             "verification_status": hospital["verification_status"],
+            "availability_status": hospital.get("availability_status", "unknown"),
+            "phone": hospital.get("phone"),
         }
         for hospital in documents
     ]
+
+
+def get_hospital_for_sms(name: str) -> Optional[dict]:
+    hospital = _database["hospitals"].find_one(
+        {"name": name},
+        {"name": 1, "phone": 1, "verification_status": 1, "availability_status": 1},
+    )
+    if not hospital:
+        return None
+    return {
+        "name": hospital["name"],
+        "phone": hospital.get("phone"),
+        "verification_status": hospital.get("verification_status"),
+        "availability_status": hospital.get("availability_status", "unknown"),
+    }
 
 
 def transition_status(

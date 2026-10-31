@@ -1,4 +1,5 @@
 """API, persistence, real-time, and static-front-end integration tests."""
+import asyncio
 import json
 import os
 import time
@@ -9,12 +10,14 @@ TEST_DB_NAME = f"solvex_test_{uuid.uuid4().hex}"
 os.environ["SOLVEX_MONGODB_URI"] = f"mongodb://localhost:27017/{TEST_DB_NAME}"
 
 import pytest  # noqa: E402
+import httpx  # noqa: E402
 from pymongo import MongoClient  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from main import app  # noqa: E402
 from solvex.analysis import compute_severity  # noqa: E402
 from solvex.security import create_signature  # noqa: E402
+from solvex.routing import nearest_hospital_route  # noqa: E402
 from solvex.storage import (  # noqa: E402
     _ensure_alert_user_id_allowed,
     _ensure_user_health_fields_allowed,
@@ -498,6 +501,7 @@ def test_hospital_recommendations_exclude_unverified_records():
                 "location": {"type": "Point", "coordinates": [3.0588, 36.7538]},
                 "capabilities": ["trauma"],
                 "verification_status": "unverified",
+                "availability_status": "unavailable",
             }
         ).inserted_id
         try:
@@ -505,7 +509,10 @@ def test_hospital_recommendations_exclude_unverified_records():
             assert response.status_code == 201
             assert response.json()["analysis"]["hospitals"] == []
 
-            hospitals.update_one({"_id": record_id}, {"$set": {"verification_status": "verified"}})
+            hospitals.update_one(
+                {"_id": record_id},
+                {"$set": {"verification_status": "verified", "availability_status": "available"}},
+            )
             verified_alert = client.post(
                 "/alerts",
                 json={**ALERT, "device_id": f"verified-{uuid.uuid4().hex}"},
@@ -515,6 +522,7 @@ def test_hospital_recommendations_exclude_unverified_records():
             assert len(recommendations) == 1
             assert recommendations[0]["name"] == "Unverified test hospital"
             assert recommendations[0]["verification_status"] == "verified"
+            assert recommendations[0]["availability_status"] == "available"
         finally:
             hospitals.delete_one({"_id": record_id})
             mongo.close()
@@ -550,15 +558,115 @@ def test_hospitals_endpoint_returns_all_locations_and_verification_status():
             ]
             assert result[0]["lat"] == 36.7 and result[0]["lng"] == 3.1
             assert result[0]["verification_status"] == "unverified"
+            assert result[0]["availability_status"] == "unknown"
             assert result[1]["verification_status"] == "verified"
+            assert result[1]["availability_status"] == "unknown"
 
             dashboard = client.get("/dashboard/").text
             assert 'id="hospitalCount"' in dashboard
             assert 'apiUrl("/hospitals")' in dashboard
             assert "Hospital (unverified)" in dashboard
+            assert "availability_status || \"unknown\"" in dashboard
+            assert "routing/nearest-hospital?${query}" in dashboard
+            assert "route.geometry.coordinates.map(([lng, lat]) => [lat, lng])" in dashboard
+            assert 'class="route-steps"' in dashboard
         finally:
             hospitals.delete_many({"name": {"$in": ["Unverified map hospital", "Verified map hospital"]}})
             mongo.close()
+
+
+def test_road_route_checks_hospital_availability():
+    requested_paths = []
+
+    def routing_response(request):
+        requested_paths.append(request.url.path)
+        if "/table/" in request.url.path:
+            return httpx.Response(200, json={"code": "Ok", "distances": [[800]], "durations": [[90]]})
+        return httpx.Response(
+            200,
+            json={
+                "code": "Ok",
+                "routes": [{
+                    "distance": 800,
+                    "duration": 90,
+                    "geometry": {"type": "LineString", "coordinates": [[3.0, 36.7], [3.01, 36.71]]},
+                    "legs": [{"steps": []}],
+                }],
+            },
+        )
+
+    async def get_route():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(routing_response)) as client:
+            return await nearest_hospital_route(
+                36.7,
+                3.0,
+                [
+                    {
+                        "name": "Unavailable Hospital",
+                        "lat": 36.7001,
+                        "lng": 3.0001,
+                        "verification_status": "verified",
+                        "availability_status": "unavailable",
+                    },
+                    {
+                        "name": "Available Hospital",
+                        "lat": 36.71,
+                        "lng": 3.01,
+                        "verification_status": "verified",
+                        "availability_status": "available",
+                    },
+                    {
+                        "name": "Unknown Hospital",
+                        "lat": 36.7002,
+                        "lng": 3.0002,
+                        "verification_status": "verified",
+                        "availability_status": "unknown",
+                    },
+                ],
+                client=client,
+            )
+
+    route = asyncio.run(get_route())
+    assert route["hospital"]["name"] == "Available Hospital"
+    assert route["hospital"]["availability_status"] == "available"
+    assert all("36.7001" not in path for path in requested_paths)
+
+
+def test_road_route_retries_transient_provider_error():
+    table_attempts = 0
+
+    def routing_response(request):
+        nonlocal table_attempts
+        if "/table/" in request.url.path:
+            table_attempts += 1
+            if table_attempts == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, json={"code": "Ok", "distances": [[800]], "durations": [[90]]})
+        return httpx.Response(
+            200,
+            json={
+                "code": "Ok",
+                "routes": [{
+                    "distance": 800,
+                    "duration": 90,
+                    "geometry": {"type": "LineString", "coordinates": [[3.0, 36.7], [3.01, 36.71]]},
+                    "legs": [{"steps": []}],
+                }],
+            },
+        )
+
+    async def get_route():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(routing_response)) as client:
+            return await nearest_hospital_route(
+                36.7,
+                3.0,
+                [{"name": "Available Hospital", "lat": 36.71, "lng": 3.01, "availability_status": "available"}],
+                client=client,
+            )
+
+    route = asyncio.run(get_route())
+    assert table_attempts == 2
+    assert route["hospital"]["name"] == "Available Hospital"
 
 
 def test_rate_limit_and_nonce_claiming():

@@ -123,6 +123,8 @@
   .hosp { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
   .hosp.best { border-color: var(--blue); }
   .hosp .tags { display: flex; flex-wrap: wrap; gap: 5px; margin: 6px 0 2px; }
+  .route-steps { max-height: 190px; overflow: auto; margin: 8px 0 0; padding-left: 24px; }
+  .route-steps li { padding: 4px 0; }
   .actions { display: grid; gap: 8px; margin-top: 18px; }
   .btn { padding: 13px; border-radius: 12px; border: 1px solid var(--line); background: transparent; font-weight: 700; }
   .btn.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
@@ -200,7 +202,7 @@ const ACTIONS = {
   closed: [],
 };
 
-const state = { alerts: new Map(), hospitals: [], selected: null, filter: "active", sound: false, fresh: new Set(), firstSnapshot: true, hospitalsLoaded: false, initialMapFitDone: false };
+const state = { alerts: new Map(), hospitals: [], roadRoutes: new Map(), routeRequests: new Map(), selected: null, filter: "active", sound: false, fresh: new Set(), firstSnapshot: true, hospitalsLoaded: false, initialMapFitDone: false };
 
 // ---------- helpers ----------
 const levelOf = (a) => { const l = a.analysis && a.analysis.severity && a.analysis.severity.level; return RANK[l] !== undefined && l !== "pending" ? l : "pending"; };
@@ -259,7 +261,7 @@ function renderHospitalMarkers() {
       ? `<br>${hospital.capabilities.map(esc).join(", ")}`
       : "";
     L.marker([hospital.lat, hospital.lng], { icon, zIndexOffset: 200 })
-      .bindPopup(`<strong>${esc(hospital.name)}</strong><br>${esc(verification)}${capabilities}`)
+      .bindPopup(`<strong>${esc(hospital.name)}</strong><br>${esc(verification)} · availability: ${esc(hospital.availability_status || "unknown")}${capabilities}`)
       .bindTooltip(esc(hospital.name))
       .addTo(hospLayer);
   }
@@ -303,12 +305,60 @@ function renderHospitals() {
   recommendationLayer.clearLayers();
   const a = state.alerts.get(state.selected);
   if (!a) return;
-  const hs = hospitalsOf(a).filter((h) => h.verification_status === "verified" && okLL(h)).slice(0, 3);
-  hs.forEach((h, i) => {
-    L.marker([h.lat, h.lng], { icon: L.divIcon({ className: "", html: `<div class="hk ${i === 0 ? "best" : ""}">H</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }), zIndexOffset: 300 })
-      .bindTooltip(esc(h.name)).addTo(recommendationLayer);
-  });
-  if (hs[0]) L.polyline([[a.data.lat, a.data.lng], [hs[0].lat, hs[0].lng]], { color: "#4c9aff", weight: 3, dashArray: "6 8" }).addTo(recommendationLayer);
+  const route = state.roadRoutes.get(a.id);
+  if (!route) {
+    loadRoadRoute(a);
+    return;
+  }
+  if (route.error || !route.geometry?.coordinates?.length) return;
+
+  const hospital = route.hospital;
+  const verified = hospital.verification_status === "verified";
+  const coordinates = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
+  L.marker([hospital.lat, hospital.lng], {
+    icon: L.divIcon({ className: "", html: `<div class="hk best">H</div>`, iconSize: [26, 26], iconAnchor: [13, 13] }),
+    zIndexOffset: 500,
+  }).bindTooltip(`${esc(hospital.name)} · ${verified ? "verified" : "unverified"} · ${esc(hospital.availability_status || "unknown")}`).addTo(recommendationLayer);
+  L.polyline(coordinates, {
+    color: verified ? "#36c995" : "#ffb020",
+    weight: 6,
+    opacity: 0.95,
+  }).bindTooltip(
+    `${esc(route.distance_km)} km · about ${esc(route.duration_min)} min · ${verified ? "verified hospital" : "unverified hospital"}`,
+    { sticky: true }
+  ).addTo(recommendationLayer);
+}
+
+async function loadRoadRoute(alert) {
+  if (state.routeRequests.has(alert.id)) return;
+  const query = new URLSearchParams({ lat: alert.data.lat, lng: alert.data.lng });
+  const request = fetch(apiUrl(`/routing/nearest-hospital?${query}`))
+    .then(async (response) => {
+      if (!response.ok) throw new Error(`Routing service returned HTTP ${response.status}`);
+      return response.json();
+    })
+    .then((route) => state.roadRoutes.set(alert.id, route))
+    .catch((error) => {
+      console.warn("Could not load a road route for this alert:", error);
+      state.roadRoutes.set(alert.id, { error: "Road route unavailable from the configured routing service." });
+    })
+    .finally(() => {
+      state.routeRequests.delete(alert.id);
+      if (state.selected === alert.id) {
+        renderHospitals();
+        renderDetail();
+        const route = state.roadRoutes.get(alert.id);
+        if (route?.geometry?.coordinates?.length) {
+          const points = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
+          map.fitBounds(L.latLngBounds(points), {
+            paddingTopLeft: [60, 60],
+            paddingBottomRight: [window.innerWidth > 900 ? 440 : 60, 60],
+            maxZoom: 15,
+          });
+        }
+      }
+    });
+  state.routeRequests.set(alert.id, request);
 }
 
 // ---------- list ----------
@@ -357,12 +407,22 @@ function renderStats() {
 
 // ---------- detail panel ----------
 function hospitalsHTML(a) {
+  const route = state.roadRoutes.get(a.id);
+  const routeHTML = route?.error
+    ? `<div class="empty">${esc(route.error)}</div>`
+    : route
+      ? `<div class="hosp ${route.hospital.verification_status === "verified" ? "best" : ""}">
+          <div class="row"><strong>${esc(route.hospital.name)}</strong><span class="badge">${esc(route.hospital.verification_status)}</span><span class="badge">${esc(route.hospital.availability_status || "unknown")}</span></div>
+          <div class="muted">${esc(route.distance_km)} km driving · about ${esc(route.duration_min)} min${route.hospital.verification_status !== "verified" || !["available", "limited"].includes(route.hospital.availability_status) ? " · informational only; confirm hospital status before dispatch" : ""}</div>
+          ${route.steps.length ? `<ol class="route-steps">${route.steps.map((step) => `<li>${esc(step.instruction)}${step.distance_m ? ` <span class="muted">(${esc((step.distance_m / 1000).toFixed(1))} km)</span>` : ""}</li>`).join("")}</ol>` : ""}
+        </div>`
+      : `<div class="muted">Calculating driving route to the nearest listed hospital...</div>`;
   const all = hospitalsOf(a);
   const hs = all.filter((h) => h.verification_status === "verified").slice(0, 3);
   const unverified = all.filter((h) => h.verification_status !== "verified");
   if (!hs.length) {
     const names = unverified.map((hospital) => esc(hospital.name)).join(", ");
-    return `<div class="empty">No verified hospitals are available near this alert. Unverified records are excluded from recommendations.${names ? `<br>Unverified: ${names}` : ""}</div>`;
+    return `<div class="empty">No verified hospital recommendation is available.${names ? `<br>Unverified records: ${names}` : ""}</div>${routeHTML}`;
   }
   const recommendations = hs.map((h, i) => `<div class="hosp ${i === 0 ? "best" : ""}">
       <div class="row"><strong>${esc(h.name)}</strong><span class="badge">verified</span>${i === 0 ? '<span class="chip green grow-0">RECOMMENDED</span>' : ""}</div>
@@ -372,7 +432,7 @@ function hospitalsHTML(a) {
   const disclaimer = unverified.length
     ? `<p class="muted">Unverified records are not recommended: ${unverified.map((hospital) => esc(hospital.name)).join(", ")}</p>`
     : "";
-  return recommendations + disclaimer;
+  return routeHTML + recommendations + disclaimer;
 }
 
 function renderDetail() {

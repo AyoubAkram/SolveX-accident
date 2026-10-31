@@ -189,6 +189,7 @@
 </div>
 
 <script src="/shared/api-config.js"></script>
+<script src="nearestHospital.js"></script>
 <script>
 "use strict";
 const API_BASE_URL = (window.SOLVEX_API_BASE_URL || "").trim().replace(/\/+$/, "");
@@ -756,6 +757,10 @@ async function sendAlert() {
         if (r.ok) {
           const a = await r.json();
           alertId = a.id;
+          notifyNearestHospital(a.id, pos).catch((error) => {
+            console.warn("Hospital SMS notification failed; the alert remains active.", error);
+            logDetectorEvent("Hospital notification unavailable: " + error.message);
+          });
           const result = a.analysis?.severity;
           const severityLabel = result ? `${result.level.toUpperCase()} (${result.score}/100)` : `${severity.label} (${severity.score}/100)`;
           const simulationLabel = body.source === "simulated" ? "(SIMULATION) " : "";
@@ -784,6 +789,29 @@ async function sendAlert() {
     $("ok").disabled = false;
     $("reset").disabled = false;
   }
+}
+
+async function notifyNearestHospital(storedAlertId, position) {
+  if (!window.SolveXNearestHospital) return;
+  const sendSms = async (phone, _message, hospital) => {
+    const response = await fetch(apiUrl("/api/send-sms"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        alert_id: storedAlertId,
+        hospital_name: hospital.name,
+        phone,
+        road_km: hospital.roadKm,
+      }),
+    });
+    if (!response.ok) throw new Error("SMS request rejected (" + response.status + ").");
+    return response.json();
+  };
+  return window.SolveXNearestHospital.handleAccident(
+    { lat: position.lat, lng: position.lng },
+    sendSms,
+    { alertId: storedAlertId, apiUrl }
+  );
 }
 
 // Status updates by polling ONLY this alert (the websocket broadcasts everyone's alerts, so it stays dispatcher-only)

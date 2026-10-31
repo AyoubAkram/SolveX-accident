@@ -20,6 +20,7 @@ class HospitalRecommendation(TypedDict):
     capabilities: list[str]
     why: str
     verification_status: Literal["verified"]
+    availability_status: Literal["available", "limited", "unavailable", "unknown"]
 
 
 class AnalysisResult(TypedDict):
