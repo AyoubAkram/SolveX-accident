@@ -338,9 +338,17 @@ async function loadRoadRoute(alert) {
       return response.json();
     })
     .then((route) => state.roadRoutes.set(alert.id, route))
-    .catch((error) => {
-      console.warn("Could not load a road route for this alert:", error);
-      state.roadRoutes.set(alert.id, { error: "Road route unavailable from the configured routing service." });
+    .catch(async (error) => {
+      console.warn("API road routing failed; trying the dashboard fallback:", error);
+      try {
+        const route = await loadRoadRouteFallback(alert);
+        state.roadRoutes.set(alert.id, route);
+      } catch (fallbackError) {
+        console.warn("Could not load a road route for this alert:", fallbackError);
+        state.roadRoutes.set(alert.id, {
+          error: `Road route unavailable. ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+        });
+      }
     })
     .finally(() => {
       state.routeRequests.delete(alert.id);
@@ -359,6 +367,105 @@ async function loadRoadRoute(alert) {
       }
     });
   state.routeRequests.set(alert.id, request);
+}
+
+async function loadRoadRouteFallback(alert) {
+  const hospitalsResponse = await fetch(apiUrl("/hospitals"));
+  if (!hospitalsResponse.ok) {
+    throw new Error(`Hospital list request returned HTTP ${hospitalsResponse.status}.`);
+  }
+  const rows = await hospitalsResponse.json();
+  if (!Array.isArray(rows)) throw new Error("Hospital list response was invalid.");
+
+  const usable = rows.map((hospital) => ({
+    ...hospital,
+    lat: Number(hospital.lat),
+    lng: Number(hospital.lng),
+    verification_status: hospital.verification_status || "unverified",
+    availability_status: hospital.availability_status || "unknown",
+  })).filter((hospital) =>
+    hospital.name
+    && Number.isFinite(hospital.lat)
+    && hospital.lat >= -90
+    && hospital.lat <= 90
+    && Number.isFinite(hospital.lng)
+    && hospital.lng >= -180
+    && hospital.lng <= 180
+    && hospital.availability_status !== "unavailable"
+  );
+  const verified = usable.filter((hospital) => hospital.verification_status === "verified");
+  const pool = verified.length ? verified : usable;
+  const available = pool.filter((hospital) => hospital.availability_status === "available");
+  const limited = pool.filter((hospital) => hospital.availability_status === "limited");
+  const candidates = available.length ? available : limited.length ? limited : pool;
+  if (!candidates.length) throw new Error("No hospitals with usable locations are listed.");
+
+  const origin = `${alert.data.lng},${alert.data.lat}`;
+  const destinations = candidates.map((hospital) => `${hospital.lng},${hospital.lat}`);
+  const coordinates = [origin, ...destinations].join(";");
+  const tableUrl = new URL(`https://router.project-osrm.org/table/v1/driving/${coordinates}`);
+  tableUrl.search = new URLSearchParams({
+    sources: "0",
+    destinations: candidates.map((_, index) => String(index + 1)).join(";"),
+    annotations: "distance,duration",
+  }).toString();
+  const tableResponse = await fetch(tableUrl);
+  if (!tableResponse.ok) throw new Error(`Road-distance service returned HTTP ${tableResponse.status}.`);
+  const table = await tableResponse.json();
+  const distances = table.code === "Ok" ? table.distances?.[0] : null;
+  const durations = table.code === "Ok" ? table.durations?.[0] : null;
+  if (!Array.isArray(distances)) throw new Error("Road-distance service returned no distance table.");
+
+  const reachable = distances
+    .map((distance, index) => ({ distance, index }))
+    .filter(({ distance }) => Number.isFinite(distance))
+    .sort((left, right) => left.distance - right.distance);
+  if (!reachable.length) throw new Error("No listed hospital is reachable by road.");
+  const { index } = reachable[0];
+  const hospital = candidates[index];
+  const routeUrl = new URL(
+    `https://router.project-osrm.org/route/v1/driving/${origin};${hospital.lng},${hospital.lat}`,
+  );
+  routeUrl.search = new URLSearchParams({
+    overview: "full",
+    geometries: "geojson",
+    steps: "true",
+  }).toString();
+  const routeResponse = await fetch(routeUrl);
+  if (!routeResponse.ok) throw new Error(`Road-route service returned HTTP ${routeResponse.status}.`);
+  const routeResult = await routeResponse.json();
+  const route = routeResult.code === "Ok" ? routeResult.routes?.[0] : null;
+  if (!route?.geometry?.coordinates?.length) throw new Error("Road-route service returned no route geometry.");
+
+  const steps = (route.legs || []).flatMap((leg) => (leg.steps || []).map((step) => {
+    const maneuver = step.maneuver || {};
+    const type = String(maneuver.type || "continue").replaceAll("_", " ");
+    const modifier = maneuver.modifier ? ` ${maneuver.modifier}` : "";
+    const road = step.name || step.ref || "";
+    const instruction = type === "depart"
+      ? `Start${road ? ` on ${road}` : ""}`
+      : type === "arrive"
+        ? "Arrive at destination"
+        : `${type}${modifier}${road ? ` onto ${road}` : ""}`;
+    return { instruction, distance_m: Math.round(Number(step.distance) || 0) };
+  }));
+  return {
+    hospital: {
+      name: hospital.name,
+      lat: hospital.lat,
+      lng: hospital.lng,
+      verification_status: hospital.verification_status,
+      availability_status: hospital.availability_status,
+    },
+    distance_km: Math.round(Number(route.distance) / 100) / 10,
+    duration_min: Math.round(Number(route.duration) / 60),
+    geometry: route.geometry,
+    steps,
+    source: "dashboard fallback",
+    road_distance_table_km: Number.isFinite(durations?.[index])
+      ? Math.round(Number(distances[index]) / 100) / 10
+      : null,
+  };
 }
 
 // ---------- list ----------
@@ -412,7 +519,7 @@ function hospitalsHTML(a) {
     ? `<div class="empty">${esc(route.error)}</div>`
     : route
       ? `<div class="hosp ${route.hospital.verification_status === "verified" ? "best" : ""}">
-          <div class="row"><strong>${esc(route.hospital.name)}</strong><span class="badge">${esc(route.hospital.verification_status)}</span><span class="badge">${esc(route.hospital.availability_status || "unknown")}</span></div>
+          <div class="row"><strong>${esc(route.hospital.name)}</strong><span class="chip green grow-0">SHORTEST DRIVING ROUTE</span><span class="badge">${esc(route.hospital.verification_status)}</span><span class="badge">${esc(route.hospital.availability_status || "unknown")}</span></div>
           <div class="muted">${esc(route.distance_km)} km driving · about ${esc(route.duration_min)} min${route.hospital.verification_status !== "verified" || !["available", "limited"].includes(route.hospital.availability_status) ? " · informational only; confirm hospital status before dispatch" : ""}</div>
           ${route.steps.length ? `<ol class="route-steps">${route.steps.map((step) => `<li>${esc(step.instruction)}${step.distance_m ? ` <span class="muted">(${esc((step.distance_m / 1000).toFixed(1))} km)</span>` : ""}</li>`).join("")}</ol>` : ""}
         </div>`

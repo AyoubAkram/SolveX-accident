@@ -28,6 +28,14 @@
         {
           "locationWhenInUsePermission": "SolveX uses your location to attach your position to crash alerts."
         }
+      ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": false,
+          "recordAudioAndroid": false,
+          "enableBackgroundPlayback": false
+        }
       ]
     ],
     "web": {

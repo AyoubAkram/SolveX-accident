@@ -54,24 +54,44 @@ reloading the app.
 
    ```powershell
    npm.cmd install
-   npx.cmd expo install expo-location expo-sensors expo-keep-awake
+   npx.cmd expo install expo-location expo-sensors expo-keep-awake expo-audio
    npx.cmd expo start --lan
    ```
 
 5. Scan the QR code with Expo Go. Create an account or sign in, then accept the
-   location permission prompt. After a confirmed crash, the alert is sent
-   automatically when the 15-second countdown ends using the current GPS fix
-   and a default of one person. Once the API confirms delivery, the app shows
-   an emergency ID with the user's name, consented blood type, and saved
-   emergency-contact number; the number can be tapped to call. **I'm okay —
+   location permission prompt. After a confirmed crash, the emergency SOS sound
+   plays repeatedly during the 15-second countdown and stops when the alert is
+   cancelled or sent. The alert is sent automatically when the countdown ends
+   using the current GPS fix and a default of one person. Once the API confirms
+   delivery, the app shows an emergency ID with the user's name, consented
+   blood type, and saved emergency-contact number; the number can be tapped to
+   call. **I'm okay —
    cancel alert** stops the send. If you enter a blood type or emergency
    contact, signup now asks you to check the matching consent box instead of
    silently leaving those details off the responder card. If an account was
    created without saving those details, tap **Add missing profile details**
    on the emergency ID to add them later with separate consent.
+   The emergency ID ranks up to three hospitals returned by the API using
+   straight-line distance from the crash coordinates. Verification and
+   availability are displayed beside each result; confirm facility status
+   with dispatch before travelling.
    The initial sensor candidate threshold is 0.5 g; candidates still need a
    speed-drop or severe-impact confirmation before the alert countdown starts.
    **Simulate crash (test)** submits a marked test alert at the current position.
+
+For a real sensor alert, the app also asks the API to send the case ID, severity,
+victim details, and GPS/map location to the nearest verified hospital by driving
+route. The hospital inbox and SMS backup are both notified immediately; the
+backup does not wait for hospital staff to acknowledge the dashboard alert.
+The emergency ID shows whether the SMS provider accepted the request; that
+does not guarantee delivery. If Twilio rejects the message, the app shows its
+provider error code; check that code in Twilio for account or recipient
+restrictions. Test simulations never contact a hospital. SMS
+requires verified hospital records with valid phone numbers and the server-side
+Twilio settings described in the repository README. The seeded hospital records
+are unverified demo data and cannot receive SMS. Hospital staff can sign in to
+their isolated inbox at `/hospital/` using access codes configured privately on
+the API server.
 
 Motion sensing and location accuracy depend on the phone and device settings.
 The app must remain open while detecting crashes. This prototype is not

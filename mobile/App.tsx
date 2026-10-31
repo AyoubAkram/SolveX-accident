@@ -2,6 +2,7 @@ import { StatusBar } from "expo-status-bar";
 import * as Location from "expo-location";
 import { DeviceMotion } from "expo-sensors";
 import { activateKeepAwakeAsync, deactivateKeepAwake } from "expo-keep-awake";
+import { setAudioModeAsync, useAudioPlayer } from "expo-audio";
 import { useEffect, useRef, useState } from "react";
 import {
   Alert,
@@ -34,7 +35,25 @@ type CrashEvent = {
 type AlertResponse = {
   id: string;
   status: string;
-  analysis?: { severity?: { level?: string; score?: number } };
+  analysis?: {
+    severity?: { level?: string; score?: number };
+    hospitals?: HospitalRecommendation[];
+  };
+};
+
+type HospitalRecord = {
+  name: string;
+  lat: number;
+  lng: number;
+  availability_status: string;
+  verification_status: string;
+};
+
+type HospitalRecommendation = {
+  name: string;
+  distance_km: number;
+  availability_status: string;
+  verification_status: string;
 };
 
 type AuthResponse = {
@@ -61,6 +80,7 @@ const SEVERE_IMPACT_THRESHOLD = 3;
 const MIN_SPEED_KMH = 5;
 const MIN_SPEED_DROP_KMH = 5;
 const API_REQUEST_TIMEOUT_MS = 12000;
+const HOSPITAL_NOTIFICATION_TIMEOUT_MS = 60000;
 
 const colors = {
   background: "#f4f6f9",
@@ -81,6 +101,18 @@ function vectorMagnitude(value: { x: number | null; y: number | null; z: number 
 
 function makeIdempotencyKey() {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function haversineKm(from: { lat: number; lng: number }, to: { lat: number; lng: number }) {
+  const earthRadiusKm = 6371;
+  const toRadians = (degrees: number) => degrees * Math.PI / 180;
+  const latitudeDelta = toRadians(to.lat - from.lat);
+  const longitudeDelta = toRadians(to.lng - from.lng);
+  const haversine = Math.sin(latitudeDelta / 2) ** 2
+    + Math.cos(toRadians(from.lat))
+      * Math.cos(toRadians(to.lat))
+      * Math.sin(longitudeDelta / 2) ** 2;
+  return 2 * earthRadiusKm * Math.asin(Math.sqrt(haversine));
 }
 
 function ActionButton({
@@ -153,7 +185,14 @@ export default function App() {
   const [alertStage, setAlertStage] = useState<"idle" | "countdown" | "sending" | "sent" | "error">("idle");
   const [countdown, setCountdown] = useState(COUNTDOWN_SECONDS);
   const [alertMessage, setAlertMessage] = useState("");
+  const [alertSoundMessage, setAlertSoundMessage] = useState("");
   const [alertId, setAlertId] = useState<string | null>(null);
+  const [hospitalNotificationMessage, setHospitalNotificationMessage] = useState("");
+  const [hospitalSmsRetryable, setHospitalSmsRetryable] = useState(false);
+  const [hospitalSmsRetryBusy, setHospitalSmsRetryBusy] = useState(false);
+  const [recommendedHospitals, setRecommendedHospitals] = useState<HospitalRecommendation[]>([]);
+  const [hospitalStatusMessage, setHospitalStatusMessage] = useState("Finding nearby hospitals...");
+  const [hospitalsLoading, setHospitalsLoading] = useState(false);
   const [victims, setVictims] = useState(1);
   const [conscious, setConscious] = useState<boolean | null>(null);
   const [bleeding, setBleeding] = useState<boolean | null>(null);
@@ -170,9 +209,11 @@ export default function App() {
   const [profileMessage, setProfileMessage] = useState("");
 
   const locationRef = useRef<Location.LocationObject | null>(null);
+  const alertSoundPlayer = useAudioPlayer(require("./assets/emergency-sos.mp3"));
   const locationSubscriptionRef = useRef<Location.LocationSubscription | null>(null);
   const motionSubscriptionRef = useRef<{ remove: () => void } | null>(null);
   const deviceIdRef = useRef(`expo-${Platform.OS}-${Date.now().toString(36)}`);
+  const hospitalSmsRequestRef = useRef(false);
   const submissionRef = useRef<{
     idempotencyKey: string;
     body: Record<string, unknown>;
@@ -198,6 +239,30 @@ export default function App() {
       deactivateKeepAwake();
     };
   }, []);
+
+  useEffect(() => {
+    if (alertStage !== "countdown") return;
+
+    let active = true;
+    void (async () => {
+      try {
+        await setAudioModeAsync({ playsInSilentMode: true });
+        await alertSoundPlayer.seekTo(0);
+        if (!active) return;
+        alertSoundPlayer.loop = true;
+        alertSoundPlayer.play();
+      } catch (error) {
+        if (active) {
+          setAlertSoundMessage(`Alert sound unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+      alertSoundPlayer.pause();
+    };
+  }, [alertStage, alertSoundPlayer]);
 
   useEffect(() => {
     if (authUser) void requestLocation();
@@ -524,7 +589,12 @@ export default function App() {
     pendingRef.current = event;
     setEventCount((count) => count + 1);
     setAlertId(null);
+    setHospitalNotificationMessage("");
+    setRecommendedHospitals([]);
+    setHospitalStatusMessage("Finding nearby hospitals...");
+    setHospitalsLoading(false);
     setAlertMessage("");
+    setAlertSoundMessage("");
     submissionRef.current = null;
     setAlertStage("countdown");
     setCountdown(COUNTDOWN_SECONDS);
@@ -613,10 +683,20 @@ export default function App() {
       }
       const result = await response.json() as AlertResponse;
       setAlertId(result.id);
+      setRecommendedHospitals(result.analysis?.hospitals ?? []);
+      if (event.source === "simulated") {
+        setHospitalNotificationMessage("Hospital SMS is not sent for test simulations.");
+      } else {
+        setHospitalNotificationMessage("Sending the case and location to the nearest verified hospital by road...");
+        void notifyNearestHospital(result.id);
+      }
+      setHospitalsLoading(true);
+      setHospitalStatusMessage("Finding nearby hospitals...");
       const severity = result.analysis?.severity;
       const prefix = event.source === "simulated" ? "SIMULATION — " : "";
       setAlertStage("sent");
       setAlertMessage(`${prefix}Alert received${severity?.level ? ` · ${severity.level.toUpperCase()}${severity.score !== undefined ? ` (${severity.score}/100)` : ""}` : ""}.`);
+      void loadNearbyHospitals(event);
     } catch (error) {
       const reason = controller.signal.aborted
         ? `Request timed out. Connect your phone and PC to the same Wi-Fi and check that the API is running at ${API_BASE_URL}.`
@@ -628,6 +708,155 @@ export default function App() {
     } finally {
       clearTimeout(timeout);
       alertSendingRef.current = false;
+    }
+  }
+
+  async function notifyNearestHospital(storedAlertId: string) {
+    if (hospitalSmsRequestRef.current) return;
+    hospitalSmsRequestRef.current = true;
+    setHospitalSmsRetryBusy(true);
+    setHospitalSmsRetryable(false);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), HOSPITAL_NOTIFICATION_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/send-sms`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ alert_id: storedAlertId }),
+        signal: controller.signal,
+      });
+      const result = await response.json() as {
+        ok?: boolean;
+        skipped?: boolean;
+        reason?: string;
+        hospital?: string;
+        distance_km?: number;
+        route_type?: "road" | "straight_line_fallback";
+        sms_status?: "pending" | "accepted" | "failed" | "unavailable" | "cooldown";
+        sms_error?: string | null;
+        detail?: string | { message?: string };
+      };
+      if (!response.ok) {
+        const detail = typeof result.detail === "string"
+          ? result.detail
+          : result.detail?.message || "The hospital SMS request was rejected.";
+        throw new Error(`${detail} (HTTP ${response.status}).`);
+      }
+      if (result.skipped) {
+        setHospitalNotificationMessage(result.reason || "Hospital SMS was skipped.");
+        return;
+      }
+      if (result.sms_status === "pending" && result.hospital) {
+        setHospitalSmsRetryable(true);
+        setHospitalNotificationMessage(
+          `Case assigned to ${result.hospital}; the SMS backup is still processing.`,
+        );
+        return;
+      }
+      if (result.sms_status === "failed" && result.hospital) {
+        setHospitalSmsRetryable(true);
+        setHospitalNotificationMessage(
+          `Case assigned to ${result.hospital}, but the SMS backup failed${result.sms_error ? `: ${result.sms_error}` : ""}. The dashboard alert remains available.`,
+        );
+        return;
+      }
+      if (result.sms_status === "unavailable") {
+        setHospitalSmsRetryable(true);
+        setHospitalNotificationMessage(
+          typeof result.reason === "string"
+            ? result.reason
+            : "The hospital dashboard alert was assigned, but SMS is not configured for that hospital.",
+        );
+        return;
+      }
+      if (result.sms_status === "cooldown" && result.hospital) {
+        setHospitalSmsRetryable(true);
+        setHospitalNotificationMessage(
+          `Case assigned to ${result.hospital}; an SMS backup attempt was already made recently.`,
+        );
+        return;
+      }
+      if (
+        result.ok !== true
+        || !result.hospital
+        || typeof result.distance_km !== "number"
+        || !Number.isFinite(result.distance_km)
+      ) {
+        throw new Error("The hospital SMS service returned an invalid response.");
+      }
+      const distanceType = result.route_type === "road" ? "km by road" : "km estimated straight-line";
+      setHospitalNotificationMessage(
+        `SMS backup accepted for ${result.hospital} (${result.distance_km.toFixed(1)} ${distanceType}). Delivery is not confirmed.`,
+      );
+    } catch (error) {
+      const reason = controller.signal.aborted
+        ? "The hospital notification request timed out."
+        : error instanceof Error
+          ? error.message
+          : String(error);
+      setHospitalNotificationMessage(`Hospital SMS could not be sent: ${reason} The alert is still active.`);
+      setHospitalSmsRetryable(true);
+    } finally {
+      clearTimeout(timeout);
+      hospitalSmsRequestRef.current = false;
+      setHospitalSmsRetryBusy(false);
+    }
+  }
+
+  async function loadNearbyHospitals(event: CrashEvent) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), API_REQUEST_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${API_BASE_URL}/hospitals`, { signal: controller.signal });
+      if (!response.ok) throw new Error(`Hospital list API returned ${response.status}.`);
+      const rows: unknown = await response.json();
+      if (!Array.isArray(rows)) throw new Error("Hospital list response was invalid.");
+
+      const ranked = rows
+        .filter((row): row is Record<string, unknown> => typeof row === "object" && row !== null)
+        .map((row): HospitalRecord | null => {
+          const lat = Number(row.lat);
+          const lng = Number(row.lng);
+          const name = typeof row.name === "string" ? row.name.trim() : "";
+          if (!name || !Number.isFinite(lat) || lat < -90 || lat > 90
+            || !Number.isFinite(lng) || lng < -180 || lng > 180) return null;
+          return {
+            name,
+            lat,
+            lng,
+            availability_status: typeof row.availability_status === "string"
+              ? row.availability_status
+              : "unknown",
+            verification_status: typeof row.verification_status === "string"
+              ? row.verification_status
+              : "unverified",
+          };
+        })
+        .filter((hospital): hospital is HospitalRecord => hospital !== null)
+        .map((hospital): HospitalRecommendation => ({
+          name: hospital.name,
+          distance_km: haversineKm(event, hospital),
+          availability_status: hospital.availability_status,
+          verification_status: hospital.verification_status,
+        }))
+        .sort((left, right) => left.distance_km - right.distance_km)
+        .slice(0, 3);
+
+      setRecommendedHospitals(ranked);
+      setHospitalStatusMessage(
+        ranked.length
+          ? "Sorted by estimated straight-line distance from the crash location."
+          : "No hospitals with valid locations are listed in the database.",
+      );
+    } catch (error) {
+      setHospitalStatusMessage(
+        controller.signal.aborted
+          ? "Hospital search timed out. Check the API connection and try a new alert."
+          : `Could not load hospital locations: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    } finally {
+      clearTimeout(timeout);
+      setHospitalsLoading(false);
     }
   }
 
@@ -646,6 +875,10 @@ export default function App() {
     countdownTimerRef.current = null;
     pendingRef.current = null;
     setAlertId(null);
+    setHospitalNotificationMessage("");
+    setRecommendedHospitals([]);
+    setHospitalStatusMessage("Finding nearby hospitals...");
+    setHospitalsLoading(false);
     setAlertMessage("");
     setDetailsMessage("");
     setConscious(null);
@@ -1053,6 +1286,46 @@ export default function App() {
                 )}
               </View>
 
+              <View style={styles.idCardHospital}>
+                <Text style={styles.idCardLabel}>NEAREST HOSPITAL</Text>
+                <Text style={styles.idCardHospitalDistance}>{hospitalStatusMessage}</Text>
+                {!!hospitalNotificationMessage && (
+                  <Text style={styles.idCardHospitalDistance}>{hospitalNotificationMessage}</Text>
+                )}
+                {hospitalSmsRetryable && alertId && (
+                  <ActionButton
+                    label={hospitalSmsRetryBusy ? "Sending SMS..." : "Retry hospital SMS"}
+                    onPress={() => void notifyNearestHospital(alertId)}
+                    variant="secondary"
+                    disabled={hospitalSmsRetryBusy}
+                  />
+                )}
+                {hospitalsLoading && <ActivityIndicator color="#d8e5f7" style={styles.hospitalSpinner} />}
+                {recommendedHospitals.length > 0 ? (
+                  recommendedHospitals.map((hospital, index) => (
+                    <View key={`${hospital.name}-${index}`} style={styles.idCardHospitalRow}>
+                      <View style={styles.idCardHospitalDetails}>
+                        <Text style={styles.idCardContactName}>{hospital.name}</Text>
+                        <Text style={styles.idCardHospitalDistance}>
+                          ~{hospital.distance_km.toFixed(1)} km straight-line
+                        </Text>
+                      </View>
+                      <Text style={styles.idCardHospitalStatus}>
+                        {`${hospital.verification_status === "verified" ? "Verified" : "Unverified"} · ${
+                          hospital.availability_status === "unknown"
+                            ? "status unknown"
+                            : hospital.availability_status
+                        }`}
+                      </Text>
+                    </View>
+                  ))
+                ) : (
+                  <Text style={styles.idCardNoContact}>
+                    {hospitalsLoading ? "" : "Ask dispatch to confirm nearby facilities before travelling."}
+                  </Text>
+                )}
+              </View>
+
               <Pressable
                 accessibilityRole="button"
                 onPress={openProfileEditor}
@@ -1313,6 +1586,7 @@ export default function App() {
               <Text style={styles.countdownHint}>Sending your alert automatically in</Text>
               <Text style={styles.countdown}>{countdown}</Text>
               <Text style={styles.defaultNote}>Default details: 1 person · current GPS location</Text>
+              {!!alertSoundMessage && <Text accessibilityRole="alert" style={styles.errorText}>{alertSoundMessage}</Text>}
               <ActionButton label="I'm okay — cancel alert" onPress={cancelCountdown} variant="secondary" />
               <ActionButton label="Send alert now" onPress={() => {
                 if (countdownTimerRef.current) clearInterval(countdownTimerRef.current);
@@ -1433,6 +1707,12 @@ const styles = StyleSheet.create({
   idCardAlert: { color: "#ffd9dc", fontSize: 13, lineHeight: 19, marginTop: 8 },
   idCardMissingNote: { color: "#d8e5f7", fontSize: 12, lineHeight: 18, marginTop: 10 },
   idCardContact: { backgroundColor: "#222f43", borderRadius: 15, padding: 14, marginTop: 18 },
+  idCardHospital: { backgroundColor: "#222f43", borderRadius: 15, padding: 14, marginTop: 12 },
+  idCardHospitalRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, borderTopColor: "#3a4860", borderTopWidth: 1, paddingTop: 10, marginTop: 10 },
+  idCardHospitalDetails: { flex: 1 },
+  idCardHospitalDistance: { color: "#d8e5f7", fontSize: 13, marginTop: 4 },
+  idCardHospitalStatus: { color: "#d8e5f7", fontSize: 10, fontWeight: "700", textAlign: "right", textTransform: "capitalize", maxWidth: "42%" },
+  hospitalSpinner: { alignSelf: "flex-start", marginTop: 8 },
   idCardContactName: { color: "#fff", fontSize: 15, fontWeight: "700", marginTop: 8 },
   idCardPhone: { color: "#fff", fontSize: 21, fontWeight: "800", marginTop: 5 },
   idCardNoContact: { color: "#fff", fontSize: 14, marginTop: 8 },

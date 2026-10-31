@@ -64,6 +64,7 @@ def create_app() -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
+        allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -84,6 +85,11 @@ def create_app() -> FastAPI:
         "/dashboard",
         StaticFiles(directory=STATIC_DIR / "dashboard", html=True),
         name="dashboard",
+    )
+    app.mount(
+        "/hospital",
+        StaticFiles(directory=STATIC_DIR / "hospital", html=True),
+        name="hospital-dashboard",
     )
     return app
 

@@ -96,6 +96,7 @@ const schemas = {
       id: { bsonType: "string", minLength: 1, maxLength: 64 },
       user_id: { bsonType: "string", minLength: 1 }, // links authenticated mobile alerts to users._id
       idempotency_key: { bsonType: "string", minLength: 1, maxLength: 128 },
+      hospital_name: { bsonType: "string", minLength: 1, maxLength: 200 },
       received_at: { bsonType: ["double", "int", "long"] },
       status: { enum: STATUS },
       data: {

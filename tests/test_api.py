@@ -1,10 +1,12 @@
 """API, persistence, real-time, and static-front-end integration tests."""
 import asyncio
+import io
 import json
 import os
 import time
 import uuid
 from datetime import datetime, timezone
+from urllib.error import HTTPError
 
 TEST_DB_NAME = f"solvex_test_{uuid.uuid4().hex}"
 os.environ["SOLVEX_MONGODB_URI"] = f"mongodb://localhost:27017/{TEST_DB_NAME}"
@@ -16,11 +18,15 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from main import app  # noqa: E402
 from solvex.analysis import compute_severity  # noqa: E402
+from solvex import routes as api_routes  # noqa: E402
 from solvex.security import create_signature  # noqa: E402
 from solvex.routing import nearest_hospital_route  # noqa: E402
+from solvex import sms_gateway  # noqa: E402
 from solvex.storage import (  # noqa: E402
     _ensure_alert_user_id_allowed,
+    _ensure_hospital_availability_allowed,
     _ensure_user_health_fields_allowed,
+    create_hospital_alert,
     claim_nonce,
     hit_rate_limit,
 )
@@ -41,6 +47,7 @@ def isolate_mongodb_test_database():
 def clear_test_alerts(isolate_mongodb_test_database):
     mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
     mongo[TEST_DB_NAME]["alerts"].delete_many({})
+    mongo[TEST_DB_NAME]["hospital_alerts"].delete_many({})
     yield
     mongo.close()
 
@@ -454,6 +461,11 @@ def test_strict_alert_validator_accepts_optional_user_owner():
                 "bsonType": "string",
                 "minLength": 1,
             }
+            assert schema["properties"]["hospital_name"] == {
+                "bsonType": "string",
+                "minLength": 1,
+                "maxLength": 200,
+            }
             db["alerts"].insert_one(
                 {
                     "id": "owned-test-alert",
@@ -464,6 +476,58 @@ def test_strict_alert_validator_accepts_optional_user_owner():
                     "analysis": {},
                 }
             )
+        finally:
+            mongo.close()
+
+
+def test_strict_hospital_validator_accepts_availability_status():
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    db = mongo[TEST_DB_NAME]
+    with TestClient(app):
+        try:
+            db.command(
+                "collMod",
+                "hospitals",
+                validator={
+                    "$jsonSchema": {
+                        "bsonType": "object",
+                        "required": ["name", "location", "capabilities", "verification_status"],
+                        "additionalProperties": False,
+                        "properties": {
+                            "_id": {"bsonType": "objectId"},
+                            "name": {"bsonType": "string", "minLength": 1},
+                            "location": {"bsonType": "object"},
+                            "capabilities": {"bsonType": "array"},
+                            "phone": {"bsonType": "string"},
+                            "verification_status": {"enum": ["unverified", "verified"]},
+                        },
+                    }
+                },
+                validationLevel="strict",
+                validationAction="error",
+            )
+            _ensure_hospital_availability_allowed(db)
+            schema = db.command(
+                "listCollections", filter={"name": "hospitals"}
+            )["cursor"]["firstBatch"][0]["options"]["validator"]["$jsonSchema"]
+            assert schema["properties"]["availability_status"] == {
+                "enum": ["available", "limited", "unavailable", "unknown"],
+            }
+            hospital_name = f"Availability migration {uuid.uuid4().hex[:8]}"
+            db["hospitals"].insert_one(
+                {
+                    "name": hospital_name,
+                    "location": {"type": "Point", "coordinates": [3.1, 36.8]},
+                    "capabilities": ["emergency"],
+                    "verification_status": "unverified",
+                }
+            )
+            update = db["hospitals"].update_one(
+                {"name": hospital_name},
+                {"$set": {"availability_status": "available"}},
+            )
+            assert update.modified_count == 1
+            db["hospitals"].delete_one({"name": hospital_name})
         finally:
             mongo.close()
 
@@ -523,6 +587,7 @@ def test_hospital_recommendations_exclude_unverified_records():
             assert recommendations[0]["name"] == "Unverified test hospital"
             assert recommendations[0]["verification_status"] == "verified"
             assert recommendations[0]["availability_status"] == "available"
+            assert recommendations[0]["distance_km"] == 0.0
         finally:
             hospitals.delete_one({"_id": record_id})
             mongo.close()
@@ -568,11 +633,615 @@ def test_hospitals_endpoint_returns_all_locations_and_verification_status():
             assert "Hospital (unverified)" in dashboard
             assert "availability_status || \"unknown\"" in dashboard
             assert "routing/nearest-hospital?${query}" in dashboard
+            assert "loadRoadRouteFallback(alert)" in dashboard
+            assert "table/v1/driving/" in dashboard
+            assert 'SHORTEST DRIVING ROUTE' in dashboard
             assert "route.geometry.coordinates.map(([lng, lat]) => [lat, lng])" in dashboard
             assert 'class="route-steps"' in dashboard
         finally:
             hospitals.delete_many({"name": {"$in": ["Unverified map hospital", "Verified map hospital"]}})
             mongo.close()
+
+
+def test_hospital_sms_uses_nearest_verified_road_route_and_includes_case_location(monkeypatch):
+    monkeypatch.setenv("SOLVEX_CLIENT_KEYS", "")
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    hospitals = mongo[TEST_DB_NAME]["hospitals"]
+    names = [f"SMS Road Hospital {uuid.uuid4().hex[:8]}" for _ in range(2)]
+    hospitals.insert_many(
+        [
+            {
+                "name": names[0],
+                "location": {"type": "Point", "coordinates": [3.1, 36.8]},
+                "capabilities": ["trauma"],
+                "verification_status": "verified",
+                "availability_status": "available",
+                "phone": "+213555010101",
+            },
+            {
+                "name": names[1],
+                "location": {"type": "Point", "coordinates": [3.2, 36.9]},
+                "capabilities": ["emergency"],
+                "verification_status": "verified",
+                "availability_status": "limited",
+                "phone": "+213555010102",
+            },
+        ]
+    )
+    sent = {}
+    routed_hospitals = {}
+
+    async def choose_road_nearest(lat, lng, candidates):
+        routed_hospitals["names"] = {hospital["name"] for hospital in candidates}
+        assert lat == ALERT["lat"] and lng == ALERT["lng"]
+        return {"hospital": {"name": names[1]}, "distance_km": 12.4}
+
+    monkeypatch.setattr(api_routes, "nearest_hospital_route", choose_road_nearest)
+    monkeypatch.setattr(
+        api_routes,
+        "send_twilio_sms",
+        lambda phone, message: sent.update(phone=phone, message=message),
+    )
+    try:
+        with TestClient(app) as client:
+            alert_response = client.post(
+                "/alerts",
+                json={**ALERT, "source": "manual", "device_id": f"sms-{uuid.uuid4().hex}"},
+            )
+            assert alert_response.status_code == 201
+            alert = alert_response.json()
+
+            response = client.post("/api/send-sms", json={"alert_id": alert["id"]})
+            assert response.status_code == 200, response.text
+            assert response.json() == {
+                "ok": True,
+                "hospital": names[1],
+                "distance_km": 12.4,
+                "alert_id": alert["id"],
+                "sms_status": "accepted",
+                "route_type": "road",
+            }
+            assert routed_hospitals["names"] == set(names)
+            assert sent["phone"] == "+213555010102"
+            assert f"CASE {alert['id']}" in sent["message"]
+            assert "Severity: RED (" in sent["message"]
+            assert "Victims: 2; conscious: no" in sent["message"]
+            assert f"{ALERT['lat']:.5f},{ALERT['lng']:.5f}" in sent["message"]
+            assert f"https://maps.google.com/?q={ALERT['lat']},{ALERT['lng']}" in sent["message"]
+            assert "12.4 km by road" in sent["message"]
+    finally:
+        hospitals.delete_many({"name": {"$in": names}})
+        mongo.close()
+
+
+def test_twilio_rejection_reports_provider_code_without_exposing_response_message(monkeypatch):
+    monkeypatch.setenv("SOLVEX_SMS_ENABLED", "true")
+    monkeypatch.setenv("TWILIO_ACCOUNT_SID", "AC" + "a" * 32)
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "test-token")
+    monkeypatch.setenv("TWILIO_FROM_NUMBER", "+15555550123")
+
+    def reject_request(request, timeout):
+        raise HTTPError(
+            request.full_url,
+            400,
+            "Bad Request",
+            None,
+            io.BytesIO(
+                b'{"code":21211,"message":"The To phone number is not valid."}'
+            ),
+        )
+
+    monkeypatch.setattr(sms_gateway, "urlopen", reject_request)
+    with pytest.raises(api_routes.HTTPException) as error:
+        sms_gateway.send_twilio_sms("+15555550124", "test alert")
+
+    assert error.value.status_code == 502
+    assert "Twilio error 21211" in error.value.detail
+    assert "phone number" not in error.value.detail
+
+
+def test_hospital_dashboard_login_inbox_ack_and_tenant_isolation(monkeypatch):
+    monkeypatch.setattr(api_routes, "_is_loopback_request", lambda _request: True)
+    monkeypatch.setenv(
+        "SOLVEX_HOSPITAL_ACCESS_CODES",
+        json.dumps(
+            {
+                "Hospital Inbox A": "a" * 40,
+                "Hospital Inbox B": "b" * 40,
+            }
+        ),
+    )
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    hospitals = mongo[TEST_DB_NAME]["hospitals"]
+    hospitals.insert_many(
+        [
+            {
+                "name": "Hospital Inbox A",
+                "location": {"type": "Point", "coordinates": [3.1, 36.8]},
+                "capabilities": ["trauma"],
+                "verification_status": "verified",
+                "availability_status": "available",
+                "phone": "+213555010111",
+            },
+            {
+                "name": "Hospital Inbox B",
+                "location": {"type": "Point", "coordinates": [3.2, 36.9]},
+                "capabilities": ["emergency"],
+                "verification_status": "verified",
+                "availability_status": "available",
+                "phone": "+213555010112",
+            },
+        ]
+    )
+
+    async def route_to_hospital_a(lat, lng, candidates):
+        assert lat == ALERT["lat"] and lng == ALERT["lng"]
+        return {"hospital": {"name": "Hospital Inbox A"}, "distance_km": 7.3}
+
+    monkeypatch.setattr(api_routes, "nearest_hospital_route", route_to_hospital_a)
+    monkeypatch.setattr(api_routes, "send_twilio_sms", lambda *_args: None)
+    try:
+        with TestClient(app) as hospital_a, TestClient(app) as hospital_b:
+            alert_response = hospital_a.post(
+                "/alerts",
+                json={**ALERT, "device_id": f"hospital-inbox-{uuid.uuid4().hex}"},
+            )
+            assert alert_response.status_code == 201
+            alert = alert_response.json()
+            created, _ = create_hospital_alert(
+                alert["id"],
+                "Hospital Inbox A",
+                alert["received_at"],
+                7.3,
+                "road",
+            )
+            assert created
+
+            assert hospital_a.get("/api/hospital/alerts").status_code == 401
+            blocked_origin = hospital_a.post(
+                "/api/hospital/login",
+                headers={"Origin": "https://untrusted.example"},
+                json={"hospital_name": "Hospital Inbox A", "access_code": "a" * 40},
+            )
+            assert blocked_origin.status_code == 403
+            login_a = hospital_a.post(
+                "/api/hospital/login",
+                headers={"Origin": "http://127.0.0.1:8001"},
+                json={"hospital_name": "Hospital Inbox A", "access_code": "a" * 40},
+            )
+            assert login_a.status_code == 200
+            assert login_a.json()["hospital"] == "Hospital Inbox A"
+            assert "samesite=strict" in login_a.headers["set-cookie"].lower()
+
+            dashboard = hospital_a.get("/hospital/")
+            assert dashboard.status_code == 200
+            assert "Hospital sign in" in dashboard.text
+
+            login_b = hospital_b.post(
+                "/api/hospital/login",
+                json={"hospital_name": "Hospital Inbox B", "access_code": "b" * 40},
+            )
+            assert login_b.status_code == 200
+
+            with hospital_a.websocket_connect(
+                "/ws/hospital",
+                headers={"origin": "http://127.0.0.1:8001"},
+            ) as socket:
+                snapshot = socket.receive_json()
+                assert snapshot["type"] == "hospital_snapshot"
+                assert [item["alert"]["id"] for item in snapshot["items"]] == [alert["id"]]
+
+                live_alert_response = hospital_a.post(
+                    "/alerts",
+                    json={
+                        **ALERT,
+                        "source": "manual",
+                        "device_id": f"hospital-live-{uuid.uuid4().hex}",
+                    },
+                )
+                assert live_alert_response.status_code == 201
+                live_alert = live_alert_response.json()
+                notification = socket.receive_json()
+                assert notification["type"] == "hospital_alert_created"
+                assert notification["item"]["alert"]["id"] == live_alert["id"]
+                assert notification["item"]["alert"]["hospital_name"] == "Hospital Inbox A"
+                assert notification["item"]["delivery"]["hospital_name"] == "Hospital Inbox A"
+                fetched_alert = hospital_a.get(f"/alerts/{live_alert['id']}")
+                assert fetched_alert.status_code == 200
+                assert fetched_alert.json()["hospital_name"] == "Hospital Inbox A"
+                sms_update = socket.receive_json()
+                assert sms_update["type"] == "hospital_alert_updated"
+                assert sms_update["delivery"]["sms_status"] == "accepted"
+
+            inbox_a = hospital_a.get(
+                "/api/hospital/alerts",
+                headers={"Origin": "http://127.0.0.1:8001"},
+            )
+            assert inbox_a.status_code == 200
+            live_inbox_item = next(
+                item for item in inbox_a.json() if item["alert"]["id"] == live_alert["id"]
+            )
+            assert live_inbox_item["alert"]["hospital_name"] == "Hospital Inbox A"
+            assert {item["alert"]["id"] for item in inbox_a.json()} == {
+                alert["id"],
+                live_alert["id"],
+            }
+            assert hospital_b.get("/api/hospital/alerts").json() == []
+            assert hospital_b.post(f"/api/hospital/alerts/{live_alert['id']}/ack").status_code == 404
+
+            acknowledged = hospital_a.post(f"/api/hospital/alerts/{alert['id']}/ack")
+            assert acknowledged.status_code == 200
+            assert acknowledged.json()["dashboard_status"] == "acknowledged"
+
+            hospital_a.post("/api/hospital/logout")
+            assert hospital_a.get("/api/hospital/me").status_code == 401
+    finally:
+        hospitals.delete_many({"name": {"$in": ["Hospital Inbox A", "Hospital Inbox B"]}})
+        mongo.close()
+
+
+def test_hospital_demo_login_defaults_to_shared_code_for_all_hospitals_and_is_loopback_only(monkeypatch):
+    hospital_names = [
+        f"Demo Hospital {uuid.uuid4().hex[:8]}",
+        f"Verified Demo Hospital {uuid.uuid4().hex[:8]}",
+    ]
+    monkeypatch.setenv("SOLVEX_HOSPITAL_ACCESS_CODES", "{}")
+    monkeypatch.setenv("SOLVEX_HOSPITAL_DEMO_MODE", "true")
+    monkeypatch.delenv("SOLVEX_HOSPITAL_DEMO_CODE", raising=False)
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    hospitals = mongo[TEST_DB_NAME]["hospitals"]
+    hospitals.insert_many(
+        {
+            "name": hospital_name,
+            "location": {"type": "Point", "coordinates": [3.1, 36.8]},
+            "capabilities": ["trauma"],
+            "verification_status": "verified" if index else "unverified",
+            "availability_status": "available",
+        }
+        for index, hospital_name in enumerate(hospital_names)
+    )
+    try:
+        monkeypatch.setattr(api_routes, "_is_loopback_request", lambda _request: True)
+        with TestClient(app) as local_client:
+            for hospital_name in hospital_names:
+                login = local_client.post(
+                    "/api/hospital/login",
+                    json={"hospital_name": hospital_name, "access_code": "demo123"},
+                )
+                assert login.status_code == 200
+                assert login.json() == {"ok": True, "hospital": hospital_name, "demo": True}
+
+        monkeypatch.setattr(api_routes, "_is_loopback_request", lambda _request: False)
+        with TestClient(app) as remote_client:
+            for hospital_name in hospital_names:
+                login = remote_client.post(
+                    "/api/hospital/login",
+                    json={"hospital_name": hospital_name, "access_code": "demo123"},
+                )
+                assert login.status_code == 401
+    finally:
+        hospitals.delete_many({"name": {"$in": hospital_names}})
+        mongo.close()
+
+
+def test_sms_backup_retries_failed_delivery_without_reassigning_alert(monkeypatch):
+    monkeypatch.setenv("SOLVEX_CLIENT_KEYS", "")
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    hospitals = mongo[TEST_DB_NAME]["hospitals"]
+    hospital_name = f"SMS Retry Hospital {uuid.uuid4().hex[:8]}"
+    hospitals.insert_one(
+        {
+            "name": hospital_name,
+            "location": {"type": "Point", "coordinates": [3.1, 36.8]},
+            "capabilities": ["trauma"],
+            "verification_status": "verified",
+            "availability_status": "available",
+            "phone": "+213555010121",
+        }
+    )
+    sms_messages = []
+    route_calls = []
+
+    async def route_to_retry_hospital(lat, lng, candidates):
+        route_calls.append((lat, lng))
+        assert [candidate["name"] for candidate in candidates] == [hospital_name]
+        return {"hospital": {"name": hospital_name}, "distance_km": 8.1}
+
+    def fail_first_sms(phone, message):
+        sms_messages.append((phone, message))
+        if len(sms_messages) == 1:
+            raise api_routes.HTTPException(502, "Temporary SMS provider failure.")
+
+    monkeypatch.setattr(api_routes, "nearest_hospital_route", route_to_retry_hospital)
+    monkeypatch.setattr(api_routes, "claim_sms_attempt", lambda *_args: "claimed")
+    monkeypatch.setattr(api_routes, "send_twilio_sms", fail_first_sms)
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/alerts",
+                json={
+                    **ALERT,
+                    "source": "manual",
+                    "device_id": f"sms-retry-{uuid.uuid4().hex}",
+                },
+            )
+            assert response.status_code == 201
+            alert_id = response.json()["id"]
+            delivery = mongo[TEST_DB_NAME]["hospital_alerts"].find_one({"alert_id": alert_id})
+            assert delivery["hospital_name"] == hospital_name
+            assert delivery["sms_status"] == "failed"
+            assert delivery["sms_error"] == "Temporary SMS provider failure."
+
+            retry = client.post("/api/send-sms", json={"alert_id": alert_id})
+            assert retry.status_code == 200
+            assert retry.json()["sms_status"] == "accepted"
+            assert len(sms_messages) == 2
+            assert len(route_calls) == 1
+            delivery = mongo[TEST_DB_NAME]["hospital_alerts"].find_one({"alert_id": alert_id})
+            assert delivery["hospital_name"] == hospital_name
+            assert delivery["sms_status"] == "accepted"
+    finally:
+        hospitals.delete_one({"name": hospital_name})
+        mongo.close()
+
+
+def test_sms_backup_uses_straight_line_when_road_routing_fails(monkeypatch):
+    monkeypatch.setenv("SOLVEX_CLIENT_KEYS", "")
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    hospitals = mongo[TEST_DB_NAME]["hospitals"]
+    hospital_name = f"SMS Fallback Hospital {uuid.uuid4().hex[:8]}"
+    hospitals.insert_one(
+        {
+            "name": hospital_name,
+            "location": {"type": "Point", "coordinates": [3.1, 36.8]},
+            "capabilities": ["trauma"],
+            "verification_status": "verified",
+            "availability_status": "available",
+            "phone": "+213555010121",
+        }
+    )
+    sms_messages = []
+
+    async def unavailable_route(*_args):
+        raise api_routes.RouteUnavailable("test routing outage")
+
+    monkeypatch.setattr(api_routes, "nearest_hospital_route", unavailable_route)
+    monkeypatch.setattr(
+        api_routes,
+        "send_twilio_sms",
+        lambda phone, message: sms_messages.append((phone, message)),
+    )
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/alerts",
+                json={
+                    **ALERT,
+                    "source": "manual",
+                    "device_id": f"sms-fallback-{uuid.uuid4().hex}",
+                },
+            )
+            assert response.status_code == 201
+            alert = response.json()
+
+            delivery_response = client.get("/api/hospital/alerts")
+            assert delivery_response.status_code == 401
+            stored_delivery = mongo[TEST_DB_NAME]["hospital_alerts"].find_one(
+                {"alert_id": alert["id"]},
+                {"_id": 0},
+            )
+            assert stored_delivery["hospital_name"] == hospital_name
+            assert stored_delivery["route_type"] == "straight_line_fallback"
+            assert stored_delivery["sms_status"] == "accepted"
+            assert len(sms_messages) == 1
+            assert sms_messages[0][0] == "+213555010121"
+            assert "estimated straight-line" in sms_messages[0][1]
+            assert f"https://maps.google.com/?q={ALERT['lat']},{ALERT['lng']}" in sms_messages[0][1]
+    finally:
+        hospitals.delete_one({"name": hospital_name})
+        mongo.close()
+
+
+def test_hospital_dashboard_assignment_does_not_require_sms_phone(monkeypatch):
+    monkeypatch.setenv("SOLVEX_CLIENT_KEYS", "")
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    hospitals = mongo[TEST_DB_NAME]["hospitals"]
+    hospital_name = f"Dashboard Only Hospital {uuid.uuid4().hex[:8]}"
+    hospitals.insert_one(
+        {
+            "name": hospital_name,
+            "location": {"type": "Point", "coordinates": [3.1, 36.8]},
+            "capabilities": ["trauma"],
+            "verification_status": "verified",
+            "availability_status": "available",
+        }
+    )
+
+    async def route_to_dashboard_hospital(lat, lng, candidates):
+        assert lat == ALERT["lat"] and lng == ALERT["lng"]
+        assert [candidate["name"] for candidate in candidates] == [hospital_name]
+        return {"hospital": {"name": hospital_name}, "distance_km": 8.1}
+
+    monkeypatch.setattr(api_routes, "nearest_hospital_route", route_to_dashboard_hospital)
+    monkeypatch.setattr(
+        api_routes,
+        "send_twilio_sms",
+        lambda *_args: pytest.fail("A hospital without a phone number cannot receive SMS."),
+    )
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/alerts",
+                json={
+                    **ALERT,
+                    "source": "manual",
+                    "device_id": f"dashboard-no-phone-{uuid.uuid4().hex}",
+                },
+            )
+            assert response.status_code == 201
+            delivery = mongo[TEST_DB_NAME]["hospital_alerts"].find_one(
+                {"alert_id": response.json()["id"]},
+                {"_id": 0},
+            )
+            assert delivery["hospital_name"] == hospital_name
+            assert delivery["sms_status"] == "unavailable"
+    finally:
+        hospitals.delete_one({"name": hospital_name})
+        mongo.close()
+
+
+def test_simulated_alert_sms_is_skipped_without_contacting_hospital(monkeypatch):
+    monkeypatch.setenv("SOLVEX_CLIENT_KEYS", "")
+    monkeypatch.setenv("SOLVEX_HOSPITAL_DEMO_MODE", "false")
+    monkeypatch.setattr(
+        api_routes,
+        "send_twilio_sms",
+        lambda *_args: pytest.fail("A simulated alert must not send SMS."),
+    )
+    with TestClient(app) as client:
+        alert_response = client.post(
+            "/alerts",
+            json={**ALERT, "source": "simulated", "device_id": f"sim-sms-{uuid.uuid4().hex}"},
+        )
+        assert alert_response.status_code == 201
+        response = client.post(
+            "/api/send-sms",
+            json={"alert_id": alert_response.json()["id"]},
+        )
+        assert response.status_code == 200
+        assert response.json()["skipped"] is True
+        assert "Simulation" in response.json()["reason"]
+
+
+def test_local_demo_assigns_simulated_alert_and_sends_sms(monkeypatch):
+    monkeypatch.setenv("SOLVEX_CLIENT_KEYS", "")
+    monkeypatch.setenv("SOLVEX_HOSPITAL_DEMO_MODE", "true")
+    monkeypatch.setenv("SOLVEX_HOSPITAL_DEMO_CODE", "demo123")
+    hospital_name = f"Demo Inbox Hospital {uuid.uuid4().hex[:8]}"
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    hospitals = mongo[TEST_DB_NAME]["hospitals"]
+    hospitals.insert_one(
+        {
+            "name": hospital_name,
+            "location": {"type": "Point", "coordinates": [3.1, 36.8]},
+            "capabilities": ["emergency"],
+            "verification_status": "unverified",
+            "availability_status": "unknown",
+            "phone": "+213555010199",
+        }
+    )
+    sms_messages = []
+
+    async def route_to_demo_hospital(lat, lng, candidates):
+        assert lat == ALERT["lat"] and lng == ALERT["lng"]
+        assert [hospital["name"] for hospital in candidates] == [hospital_name]
+        return {"hospital": {"name": hospital_name}, "distance_km": 7.3}
+
+    monkeypatch.setattr(api_routes, "nearest_hospital_route", route_to_demo_hospital)
+    monkeypatch.setattr(api_routes, "claim_sms_attempt", lambda *_args: "claimed")
+    monkeypatch.setattr(
+        api_routes,
+        "send_twilio_sms",
+        lambda phone, message: sms_messages.append((phone, message)),
+    )
+    monkeypatch.setattr(api_routes, "_is_loopback_request", lambda _request: True)
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/alerts",
+                json={
+                    **ALERT,
+                    "source": "simulated",
+                    "device_id": f"demo-inbox-{uuid.uuid4().hex}",
+                },
+            )
+            assert response.status_code == 201
+            alert_id = response.json()["id"]
+            alert_document = mongo[TEST_DB_NAME]["alerts"].find_one({"id": alert_id})
+            assert alert_document["hospital_name"] == hospital_name
+            delivery = mongo[TEST_DB_NAME]["hospital_alerts"].find_one(
+                {"alert_id": alert_id},
+                {"_id": 0},
+            )
+            assert delivery["hospital_name"] == hospital_name
+            assert delivery["sms_status"] == "accepted"
+            assert len(sms_messages) == 1
+            assert sms_messages[0][0] == "+213555010199"
+            assert f"CASE {alert_id}" in sms_messages[0][1]
+
+            login = client.post(
+                "/api/hospital/login",
+                json={"hospital_name": hospital_name, "access_code": "demo123"},
+            )
+            assert login.status_code == 200
+            inbox = client.get("/api/hospital/alerts")
+            assert inbox.status_code == 200
+            assert [item["alert"]["id"] for item in inbox.json()] == [alert_id]
+            assert inbox.json()[0]["alert"]["hospital_name"] == hospital_name
+    finally:
+        hospitals.delete_one({"name": hospital_name})
+        mongo.close()
+
+
+def test_local_demo_can_assign_existing_simulated_alert_and_send_sms(monkeypatch):
+    monkeypatch.setenv("SOLVEX_CLIENT_KEYS", "")
+    monkeypatch.setenv("SOLVEX_HOSPITAL_DEMO_MODE", "false")
+    hospital_name = f"Demo Existing Inbox {uuid.uuid4().hex[:8]}"
+    mongo = MongoClient(os.environ["SOLVEX_MONGODB_URI"], serverSelectionTimeoutMS=5000)
+    hospitals = mongo[TEST_DB_NAME]["hospitals"]
+    hospitals.insert_one(
+        {
+            "name": hospital_name,
+            "location": {"type": "Point", "coordinates": [3.1, 36.8]},
+            "capabilities": ["emergency"],
+            "verification_status": "unverified",
+            "availability_status": "unknown",
+            "phone": "+213555010198",
+        }
+    )
+    sms_messages = []
+
+    async def route_to_demo_hospital(lat, lng, candidates):
+        assert lat == ALERT["lat"] and lng == ALERT["lng"]
+        assert [hospital["name"] for hospital in candidates] == [hospital_name]
+        return {"hospital": {"name": hospital_name}, "distance_km": 7.3}
+
+    monkeypatch.setattr(api_routes, "nearest_hospital_route", route_to_demo_hospital)
+    monkeypatch.setattr(api_routes, "claim_sms_attempt", lambda *_args: "claimed")
+    monkeypatch.setattr(
+        api_routes,
+        "send_twilio_sms",
+        lambda phone, message: sms_messages.append((phone, message)),
+    )
+    try:
+        with TestClient(app) as client:
+            response = client.post(
+                "/alerts",
+                json={
+                    **ALERT,
+                    "source": "simulated",
+                    "device_id": f"demo-old-inbox-{uuid.uuid4().hex}",
+                },
+            )
+            assert response.status_code == 201
+            alert_id = response.json()["id"]
+            assert mongo[TEST_DB_NAME]["hospital_alerts"].find_one({"alert_id": alert_id}) is None
+
+            monkeypatch.setenv("SOLVEX_HOSPITAL_DEMO_MODE", "true")
+            assigned = client.post("/api/send-sms", json={"alert_id": alert_id})
+            assert assigned.status_code == 200
+            assert assigned.json()["hospital"] == hospital_name
+            assert assigned.json()["sms_status"] == "accepted"
+            delivery = mongo[TEST_DB_NAME]["hospital_alerts"].find_one(
+                {"alert_id": alert_id},
+                {"_id": 0},
+            )
+            assert delivery["sms_status"] == "accepted"
+            assert len(sms_messages) == 1
+            assert sms_messages[0][0] == "+213555010198"
+    finally:
+        hospitals.delete_one({"name": hospital_name})
+        mongo.close()
 
 
 def test_road_route_checks_hospital_availability():
@@ -817,10 +1486,11 @@ def test_details_update_and_static():
         assert 'new URL("/ws", API_BASE_URL || location.origin)' in dashboard_page
         api_config = client.get("/shared/api-config.js")
         assert api_config.status_code == 200
-        assert (
-            'window.SOLVEX_API_BASE_URL = isLocalHost ? "" : '
-            '"https://solvex-api.onrender.com";'
-        ) in api_config.text
+        assert "window.location.hostname}:8000" in api_config.text
+        assert '"https://solvex-api.onrender.com"' in api_config.text
+        hospital_page = client.get("/hospital/")
+        assert hospital_page.status_code == 200
+        assert 'apiUrl("/api/hospital/alerts")' in hospital_page.text
         assert client.get("/dashboard/vendor/leaflet/leaflet.js").status_code == 200
         assert client.get("/", follow_redirects=False).status_code in (302, 307)
         assert client.get("/docs", follow_redirects=False).status_code in (302, 307)

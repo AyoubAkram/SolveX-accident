@@ -38,7 +38,9 @@ def init_db() -> None:
         alerts = database["alerts"]
         users = database["users"]
         sessions = database["user_sessions"]
+        hospital_alerts = database["hospital_alerts"]
         _ensure_alert_user_id_allowed(database)
+        _ensure_hospital_availability_allowed(database)
         _ensure_user_health_fields_allowed(database)
         user_indexes = users.index_information()
         for obsolete_index in ("user_email_unique", "user_id_unique"):
@@ -76,6 +78,13 @@ def init_db() -> None:
         sessions.create_index(
             [("expires_at", ASCENDING)], expireAfterSeconds=0, name="user_session_expiry"
         )
+        hospital_alerts.create_index(
+            [("alert_id", ASCENDING)], unique=True, name="hospital_alert_id_unique"
+        )
+        hospital_alerts.create_index(
+            [("hospital_name", ASCENDING), ("received_at", DESCENDING)],
+            name="hospital_alert_inbox",
+        )
     except PyMongoError:
         client.close()
         raise
@@ -85,7 +94,7 @@ def init_db() -> None:
 
 
 def _ensure_alert_user_id_allowed(database: Database) -> None:
-    """Keep the existing strict alert validator compatible with account-linked alerts."""
+    """Keep strict alert validators compatible with optional alert ownership and assignment."""
     collections = database.command("listCollections", filter={"name": "alerts"})
     entries = collections.get("cursor", {}).get("firstBatch", [])
     if not entries:
@@ -98,16 +107,51 @@ def _ensure_alert_user_id_allowed(database: Database) -> None:
     properties = schema.get("properties")
     if not isinstance(properties, dict):
         raise RuntimeError("The alerts MongoDB validator has no JSON Schema properties.")
-    if "user_id" in properties:
+    additions = {}
+    if "user_id" not in properties:
+        additions["user_id"] = {"bsonType": "string", "minLength": 1}
+    if "hospital_name" not in properties:
+        additions["hospital_name"] = {"bsonType": "string", "minLength": 1, "maxLength": 200}
+    if not additions:
         return
 
-    updated_schema = {**schema, "properties": {
-        **properties,
-        "user_id": {"bsonType": "string", "minLength": 1},
-    }}
+    updated_schema = {**schema, "properties": {**properties, **additions}}
     database.command(
         "collMod",
         "alerts",
+        validator={**validator, "$jsonSchema": updated_schema},
+    )
+
+
+def _ensure_hospital_availability_allowed(database: Database) -> None:
+    """Keep strict hospital validators compatible with availability tracking."""
+    collections = database.command("listCollections", filter={"name": "hospitals"})
+    entries = collections.get("cursor", {}).get("firstBatch", [])
+    if not entries:
+        return
+
+    validator = entries[0].get("options", {}).get("validator", {})
+    schema = validator.get("$jsonSchema")
+    if not isinstance(schema, dict) or schema.get("additionalProperties") is not False:
+        return
+    properties = schema.get("properties")
+    if not isinstance(properties, dict):
+        raise RuntimeError("The hospitals MongoDB validator has no JSON Schema properties.")
+    if "availability_status" in properties:
+        return
+
+    updated_schema = {
+        **schema,
+        "properties": {
+            **properties,
+            "availability_status": {
+                "enum": ["available", "limited", "unavailable", "unknown"],
+            },
+        },
+    }
+    database.command(
+        "collMod",
+        "hospitals",
         validator={**validator, "$jsonSchema": updated_schema},
     )
 
@@ -170,6 +214,12 @@ def _user_sessions():
     if _database is None:
         raise RuntimeError("MongoDB storage is not initialized; call init_db() during startup")
     return _database["user_sessions"]
+
+
+def _hospital_alerts():
+    if _database is None:
+        raise RuntimeError("MongoDB storage is not initialized; call init_db() during startup")
+    return _database["hospital_alerts"]
 
 
 def create_user(
@@ -481,19 +531,99 @@ def list_hospitals() -> list[dict]:
     ]
 
 
-def get_hospital_for_sms(name: str) -> Optional[dict]:
-    hospital = _database["hospitals"].find_one(
-        {"name": name},
-        {"name": 1, "phone": 1, "verification_status": 1, "availability_status": 1},
+def create_hospital_alert(
+    alert_id: str,
+    hospital_name: str,
+    received_at: float,
+    distance_km: float,
+    route_type: str,
+) -> tuple[bool, dict]:
+    try:
+        result = _hospital_alerts().update_one(
+            {"alert_id": alert_id},
+            {
+                "$setOnInsert": {
+                    "alert_id": alert_id,
+                    "hospital_name": hospital_name,
+                    "received_at": received_at,
+                    "distance_km": distance_km,
+                    "route_type": route_type,
+                    "dashboard_status": "new",
+                    "sms_status": "pending",
+                }
+            },
+            upsert=True,
+        )
+    except DuplicateKeyError:
+        result = None
+    delivery = _hospital_alerts().find_one({"alert_id": alert_id}, {"_id": 0})
+    if delivery is None:
+        raise RuntimeError("Hospital alert assignment was not persisted.")
+    return result is not None and result.upserted_id is not None, delivery
+
+
+def set_alert_hospital_name(alert_id: str, hospital_name: str) -> Optional[dict]:
+    updated = _alerts().find_one_and_update(
+        {"id": alert_id},
+        {"$set": {"hospital_name": hospital_name}},
+        return_document=ReturnDocument.AFTER,
     )
-    if not hospital:
-        return None
-    return {
-        "name": hospital["name"],
-        "phone": hospital.get("phone"),
-        "verification_status": hospital.get("verification_status"),
-        "availability_status": hospital.get("availability_status", "unknown"),
-    }
+    return row_to_alert(updated) if updated else None
+
+
+def get_hospital_alert(alert_id: str, hospital_name: str) -> Optional[dict]:
+    return _hospital_alerts().find_one(
+        {"alert_id": alert_id, "hospital_name": hospital_name},
+        {"_id": 0},
+    )
+
+
+def get_hospital_alert_for_alert(alert_id: str) -> Optional[dict]:
+    return _hospital_alerts().find_one({"alert_id": alert_id}, {"_id": 0})
+
+
+def list_hospital_alerts(hospital_name: str) -> list[dict]:
+    deliveries = _hospital_alerts().find(
+        {"hospital_name": hospital_name},
+        {"_id": 0},
+    ).sort("received_at", DESCENDING)
+    results = []
+    for delivery in deliveries:
+        alert = get_alert(delivery["alert_id"])
+        if alert is not None:
+            results.append({"delivery": delivery, "alert": alert})
+    return results
+
+
+def acknowledge_hospital_alert(alert_id: str, hospital_name: str) -> Optional[dict]:
+    _hospital_alerts().update_one(
+        {
+            "alert_id": alert_id,
+            "hospital_name": hospital_name,
+            "dashboard_status": "new",
+        },
+        {"$set": {"dashboard_status": "acknowledged", "acknowledged_at": time.time()}},
+    )
+    return get_hospital_alert(alert_id, hospital_name)
+
+
+def update_hospital_sms_status(
+    alert_id: str,
+    hospital_name: str,
+    sms_status: str,
+    sms_error: str | None = None,
+) -> Optional[dict]:
+    fields: dict[str, str] = {"sms_status": sms_status}
+    update: dict[str, object] = {"$set": fields}
+    if sms_error is None:
+        update["$unset"] = {"sms_error": ""}
+    else:
+        fields["sms_error"] = sms_error
+    _hospital_alerts().update_one(
+        {"alert_id": alert_id, "hospital_name": hospital_name},
+        update,
+    )
+    return get_hospital_alert(alert_id, hospital_name)
 
 
 def transition_status(
@@ -534,13 +664,16 @@ def set_analysis(alert_id: str, analysis: dict) -> bool:
 
 
 def row_to_alert(document: dict) -> dict:
-    return {
+    alert = {
         "id": document["id"],
         "received_at": document["received_at"],
         "status": document["status"],
         "data": document["data"],
         "analysis": document.get("analysis", {}),
     }
+    if "hospital_name" in document:
+        alert["hospital_name"] = document["hospital_name"]
+    return alert
 
 
 def get_alert(alert_id: str) -> Optional[dict]:

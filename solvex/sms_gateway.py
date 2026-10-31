@@ -1,6 +1,7 @@
 """Opt-in Twilio SMS delivery for verified hospital destinations."""
 
 import base64
+import json
 import logging
 import os
 import threading
@@ -68,6 +69,30 @@ def send_twilio_sms(phone: str, message: str) -> None:
         with urlopen(request, timeout=10) as response:
             if response.status < 200 or response.status >= 300:
                 raise HTTPException(502, "SMS provider did not accept the message.")
-    except (HTTPError, URLError, TimeoutError, OSError) as exc:
+    except HTTPError as exc:
+        provider_code = None
+        try:
+            response_body = json.loads(exc.read())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            response_body = None
+        if isinstance(response_body, dict):
+            code = response_body.get("code")
+            if isinstance(code, int) or (
+                isinstance(code, str) and code.isdigit() and len(code) <= 10
+            ):
+                provider_code = str(code)
+        provider_error = (
+            f", Twilio error {provider_code}" if provider_code is not None else ""
+        )
+        logger.warning(
+            "Twilio rejected SMS (HTTP %s%s).",
+            exc.code,
+            provider_error,
+        )
+        raise HTTPException(
+            502,
+            f"Twilio rejected the SMS request (HTTP {exc.code}{provider_error}).",
+        ) from exc
+    except (URLError, TimeoutError, OSError) as exc:
         logger.warning("Twilio SMS request failed (%s).", type(exc).__name__)
-        raise HTTPException(502, "SMS provider did not accept the message.") from exc
+        raise HTTPException(502, "Could not reach the SMS provider.") from exc

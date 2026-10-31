@@ -209,13 +209,21 @@ SOLVEX_CLIENT_KEYS={"phone-1":{"secret":"<64-or-more-hex-characters>","role":"de
 ```
 
 Never put these secrets in browser JavaScript or commit real keys. Configured
-keys strictly authenticate `POST /alerts` as `device` or `gateway`,
+keys strictly authenticate `POST /alerts` and `POST /api/send-sms` as `device`
+or `gateway`,
 `PATCH /alerts/{id}/details` as `device`, `gateway`, or `operator`, and
-`PATCH /alerts/{id}` as `operator`. The static victim and dashboard pages do
-not implement HMAC signing, so configuring keys requires a trusted backend or
-client-auth integration before those pages can submit mutations.
+`PATCH /alerts/{id}` as `operator`. The static victim and dashboard pages and the Expo app do not implement HMAC
+signing, so configuring keys requires a trusted backend or client-auth
+integration before those apps can submit mutations.
 Read endpoints and `/ws` are not authenticated, and the WebSocket has no
 connection limit; do not expose this service publicly.
+Hospital inbox endpoints use separate per-hospital access codes and an
+HttpOnly, SameSite session cookie; `/ws/hospital` requires that session and
+streams only the matching hospital's assigned alerts.
+For a hospital dashboard hosted on a different origin, set
+`SOLVEX_ALLOWED_ORIGINS` to that exact HTTPS origin (for example,
+`https://your-worker.workers.dev`). Wildcard origins are intentionally rejected
+for cross-origin hospital requests.
 
 Requests use HMAC-SHA256 over the uppercase method, request path (including
 query string), Unix timestamp, nonce, `Idempotency-Key` value, and SHA-256
@@ -239,8 +247,45 @@ record not marked verified. The straight-line distance and estimated travel
 time are not road-routing estimates. Confirm hospital information and verify
 it through an authoritative process before any operational use.
 
-`solvex/sms.py` can parse SMS-formatted alert text, but no HTTP/SMS ingress,
-provider integration, or delivery guarantee is configured. Hosting only the
+The victim page and Expo app request an SMS notification after storing an
+alert. The API selects the nearest verified hospital with available or limited
+availability by driving route, then sends the case ID, severity, victim
+details, coordinates, and a map link through Twilio immediately as a backup to
+the hospital dashboard. This backup is sent regardless of dashboard
+acknowledgement; the acknowledgement records that staff opened the case. If the
+road-routing provider is unavailable, the API assigns the nearest eligible
+hospital by straight-line distance and marks that routing fallback in the
+dashboard and SMS. SMS is disabled by default; configure `SOLVEX_SMS_ENABLED=true`,
+`TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, and `TWILIO_FROM_NUMBER` in the
+server environment to enable it. Never put provider credentials in browser
+code or commit them. Twilio acceptance is not confirmation of delivery.
+Seeded hospital records are synthetic and unverified, so they cannot receive
+real alerts until replaced with accurate records and verified by a trusted
+operator. Local demo mode is the exception for simulated alerts. A verified
+hospital can receive dashboard cases without an SMS number; a valid E.164 phone
+number is required for its SMS backup.
+When Twilio rejects a message, the API response and hospital inbox show its
+provider error code (not the provider response body); use that code to diagnose
+account, sender-number, or recipient restrictions in Twilio.
+The hospital inbox is available at <http://127.0.0.1:8000/hospital/>. Local
+front ends hosted on another port use the API on port `8000`; hospital sessions
+allow loopback-only HTTP cross-origin requests for local development. The inbox
+only shows alerts assigned to the signed-in hospital. Configure
+`SOLVEX_HOSPITAL_ACCESS_CODES` as a JSON object mapping each exact verified
+hospital name to a unique random access code of at least 32 characters. Keep
+these codes private and do not commit them. Hospital sessions expire after
+eight hours and are held in process memory; this MVP requires one API worker
+and hospital staff must sign in again after a server restart.
+For local presentation only, set `SOLVEX_HOSPITAL_DEMO_MODE=true` to enable
+the shared hospital sign-in code `demo123` (or override it with
+`SOLVEX_HOSPITAL_DEMO_CODE`). It works only for requests coming directly from
+localhost. In demo mode, simulated alerts can be assigned to the closest
+hospital dashboard even when hospital records are unverified. In this mode,
+simulated alerts also attempt SMS when a valid hospital number and provider
+credentials are configured. Real alerts still require a verified, available
+hospital. Demo mode is disabled by default and should remain disabled on public
+deployments.
+`solvex/sms.py` separately parses SMS-formatted alert text. Hosting only the
 static front end on Cloudflare Workers (`workers.dev`) does not host this
 Python/FastAPI API; the API and MongoDB need separate compatible hosting.
 This project is not monitored, safety-certified, or suitable for real
@@ -270,6 +315,14 @@ independently reviewed.
 - `POST /alerts` — create an alert and broadcast it.
 - `GET /alerts` and `GET /alerts/{id}` — list or read alerts.
 - `GET /hospitals` — list all hospital map locations and verification status.
+- `POST /api/send-sms` — for a stored alert, choose the nearest eligible
+  hospital by driving route, put the case in that hospital's inbox, and try an
+  immediate Twilio SMS backup. Retrying a failed or pending SMS preserves the
+  original hospital assignment instead of routing the case again.
+- `POST /api/hospital/login`, `GET /api/hospital/alerts`, and
+  `POST /api/hospital/alerts/{id}/ack` — hospital-scoped sign-in, inbox, and
+  acknowledgement. `WS /ws/hospital` streams only that hospital's assigned
+  alerts.
 - `PATCH /alerts/{id}` — update status.
 - `PATCH /alerts/{id}/details` — merge follow-up victim details.
 - `WS /ws` — initial snapshot, then live alert events.

@@ -155,6 +155,7 @@
     </div>
     <button id="retryLocation" class="btn secondary hidden">Retry after enabling location</button>
     <button id="retrySend" class="btn secondary hidden">Retry sending alert</button>
+    <button id="retrySms" class="btn secondary hidden">Retry hospital SMS</button>
 
     <div class="card" id="detailsCard">
       <div class="label">Quick details (optional, if you can answer)</div>
@@ -458,6 +459,7 @@ let lastPos = null;
 let locationWatchId = null;
 let pending = null, tick = null, alertId = null, poll = null;
 let idempotencyKey = null, submissionBody = null, alertSending = false;
+let smsRequestInFlight = false;
 let sensorEnabled = false;
 let wakeLock = null;
 let sensorTimeout = null;
@@ -757,7 +759,7 @@ async function sendAlert() {
         if (r.ok) {
           const a = await r.json();
           alertId = a.id;
-          notifyNearestHospital(a.id, pos).catch((error) => {
+          notifyNearestHospital(a.id).catch((error) => {
             console.warn("Hospital SMS notification failed; the alert remains active.", error);
             logDetectorEvent("Hospital notification unavailable: " + error.message);
           });
@@ -791,27 +793,53 @@ async function sendAlert() {
   }
 }
 
-async function notifyNearestHospital(storedAlertId, position) {
-  if (!window.SolveXNearestHospital) return;
-  const sendSms = async (phone, _message, hospital) => {
-    const response = await fetch(apiUrl("/api/send-sms"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        alert_id: storedAlertId,
-        hospital_name: hospital.name,
-        phone,
-        road_km: hospital.roadKm,
-      }),
-    });
-    if (!response.ok) throw new Error("SMS request rejected (" + response.status + ").");
-    return response.json();
-  };
-  return window.SolveXNearestHospital.handleAccident(
-    { lat: position.lat, lng: position.lng },
-    sendSms,
-    { alertId: storedAlertId, apiUrl }
-  );
+async function notifyNearestHospital(storedAlertId) {
+  if (smsRequestInFlight) return;
+  smsRequestInFlight = true;
+  $("retrySms").classList.add("hidden");
+  $("retrySms").disabled = true;
+  $("retrySms").textContent = "Sending SMS...";
+  try {
+  const response = await fetch(apiUrl("/api/send-sms"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ alert_id: storedAlertId }),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    const message = typeof result.detail === "string" ? result.detail : "SMS request rejected.";
+    throw new Error(message + " (HTTP " + response.status + ").");
+  }
+  if (result.skipped) {
+    logDetectorEvent("Hospital SMS skipped: " + result.reason);
+    $("retrySms").classList.add("hidden");
+  } else if (result.sms_status === "pending") {
+    logDetectorEvent(`Hospital case assigned to ${result.hospital}; SMS backup is processing.`);
+    $("retrySms").classList.remove("hidden");
+  } else if (result.sms_status === "failed") {
+    const reason = typeof result.sms_error === "string" ? `: ${result.sms_error}` : "";
+    logDetectorEvent(`Hospital case assigned to ${result.hospital}, but its SMS backup failed${reason}.`);
+    $("retrySms").classList.remove("hidden");
+  } else if (result.sms_status === "unavailable") {
+    logDetectorEvent(result.reason || `Case assigned to ${result.hospital}; no valid SMS number is configured.`);
+    $("retrySms").classList.remove("hidden");
+  } else if (result.sms_status === "cooldown") {
+    logDetectorEvent(`Hospital case assigned to ${result.hospital}; an SMS backup was already attempted recently.`);
+    $("retrySms").classList.remove("hidden");
+  } else {
+    const distanceType = result.route_type === "road" ? "km by road" : "km estimated straight-line";
+    logDetectorEvent(`SMS backup accepted for ${result.hospital} (${result.distance_km} ${distanceType}).`);
+    $("retrySms").classList.add("hidden");
+  }
+  return result;
+  } catch (error) {
+    $("retrySms").classList.remove("hidden");
+    throw error;
+  } finally {
+    smsRequestInFlight = false;
+    $("retrySms").disabled = false;
+    $("retrySms").textContent = "Retry hospital SMS";
+  }
 }
 
 // Status updates by polling ONLY this alert (the websocket broadcasts everyone's alerts, so it stays dispatcher-only)
@@ -909,6 +937,13 @@ document.addEventListener("visibilitychange", () => {
 });
 $("retryLocation").onclick = sendAlert;
 $("retrySend").onclick = sendAlert;
+$("retrySms").onclick = () => {
+  if (!alertId) return;
+  notifyNearestHospital(alertId).catch((error) => {
+    console.warn("Hospital SMS retry failed.", error);
+    logDetectorEvent("Hospital SMS retry failed: " + error.message);
+  });
+};
 $("ok").onclick = cancelCountdown;
 $("sendnow").onclick = () => { clearInterval(tick); sendAlert(); };
 $("reset").onclick = () => {
@@ -917,6 +952,7 @@ $("reset").onclick = () => {
   pending = null; alertId = null; idempotencyKey = null; submissionBody = null; alertSending = false;
   $("retrySend").classList.add("hidden");
   $("retryLocation").classList.add("hidden");
+  $("retrySms").classList.add("hidden");
   details.conscious = details.bleeding = null; details.victims = 1; $("vCount").textContent = 1;
   for (const b of document.querySelectorAll("#detailsCard .seg button")) b.classList.remove("on");
   show("idle");

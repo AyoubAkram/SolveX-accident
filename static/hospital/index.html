@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SolveX Hospital Alerts</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #172033;
+      background: #f2f5f9;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 18px max(20px, calc((100% - 1040px) / 2));
+      background: #10233f;
+      color: #fff;
+    }
+    header h1 { margin: 0; font-size: 20px; }
+    header .grow { flex: 1; }
+    button, input { font: inherit; }
+    button {
+      border: 0;
+      border-radius: 9px;
+      padding: 10px 14px;
+      background: #1769d2;
+      color: #fff;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button:disabled { opacity: .6; cursor: wait; }
+    button.secondary { background: #e8edf5; color: #233653; }
+    main { max-width: 1040px; margin: 28px auto; padding: 0 18px 40px; }
+    .panel, article {
+      background: #fff;
+      border: 1px solid #dfe6ef;
+      border-radius: 14px;
+      box-shadow: 0 5px 20px #1720330b;
+    }
+    .panel { max-width: 460px; margin: 8vh auto; padding: 24px; }
+    .panel h2 { margin-top: 0; }
+    .demo-notice { margin: 0 0 14px; padding: 12px 14px; border: 1px solid #e6b84c; border-radius: 9px; background: #fff7df; color: #684900; }
+    label { display: block; margin: 14px 0 6px; font-weight: 650; }
+    input { width: 100%; padding: 11px 12px; border: 1px solid #cbd5e1; border-radius: 9px; }
+    .error { min-height: 24px; margin: 12px 0 0; color: #bd2431; }
+    .muted { color: #607087; }
+    .topline { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
+    .topline h2 { margin: 0; font-size: 20px; }
+    .count { margin-left: auto; color: #607087; }
+    #alerts { display: grid; gap: 12px; }
+    article { padding: 18px; border-left: 5px solid #f0a321; }
+    article.acknowledged { border-left-color: #1b9a6f; }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .row h3 { margin: 0; font-size: 18px; }
+    .chip { border-radius: 999px; padding: 3px 9px; background: #fff1d2; color: #835400; font-size: 12px; font-weight: 750; }
+    .chip.red { background: #ffe4e6; color: #b42332; }
+    .chip.orange { background: #fff1d2; color: #835400; }
+    .chip.green { background: #dff7ee; color: #17684f; }
+    .details { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin: 14px 0; }
+    .detail { padding: 10px; border-radius: 9px; background: #f5f7fa; }
+    .detail span { display: block; color: #607087; font-size: 12px; text-transform: uppercase; }
+    .detail strong { overflow-wrap: anywhere; }
+    .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .actions a { color: #145ab2; font-weight: 700; }
+    .empty { padding: 36px 20px; text-align: center; color: #607087; border: 1px dashed #cbd5e1; border-radius: 12px; }
+    [hidden] { display: none !important; }
+    @media (max-width: 560px) {
+      header { padding: 14px 16px; }
+      header h1 { font-size: 17px; }
+      main { margin-top: 16px; }
+      .count { margin-left: 0; width: 100%; }
+      article { padding: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>SolveX · Hospital alerts</h1>
+    <span class="grow"></span>
+    <span id="connection" class="muted">Offline</span>
+    <button id="logout" class="secondary" hidden>Sign out</button>
+  </header>
+  <main>
+    <section id="login" class="panel">
+      <h2>Hospital sign in</h2>
+      <p class="muted">Sign in with the hospital name and access code supplied by your SolveX administrator.</p>
+      <form id="loginForm">
+        <label for="hospitalName">Hospital name</label>
+        <input id="hospitalName" name="hospital_name" required autocomplete="organization">
+        <label for="accessCode">Hospital access code</label>
+        <input id="accessCode" name="access_code" type="password" required autocomplete="current-password">
+        <p id="loginError" class="error" role="alert"></p>
+        <button id="loginButton" type="submit">Sign in</button>
+      </form>
+    </section>
+    <section id="inbox" hidden>
+      <p id="demoNotice" class="demo-notice" hidden>Local demo mode: simulated alerts can appear here even for unverified hospitals. SMS is attempted for assigned alerts when a valid hospital number and provider credentials are configured.</p>
+      <div class="topline">
+        <h2 id="hospitalTitle">Hospital inbox</h2>
+        <span id="alertCount" class="count"></span>
+      </div>
+      <div id="alerts"><div class="empty">Loading assigned alerts...</div></div>
+    </section>
+  </main>
+  <script src="/shared/api-config.js"></script>
+  <script>
+    "use strict";
+    const API_BASE_URL = (window.SOLVEX_API_BASE_URL || "").trim().replace(/\/+$/, "");
+    const apiUrl = (path) => API_BASE_URL + path;
+    const $ = (id) => document.getElementById(id);
+    const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[char]));
+    const entries = new Map();
+    let hospitalName = "";
+    let socket;
+
+    function render() {
+      const sorted = [...entries.values()].sort((a, b) =>
+        b.alert.received_at - a.alert.received_at
+      );
+      $("alertCount").textContent = `${sorted.length} assigned case${sorted.length === 1 ? "" : "s"}`;
+      if (!sorted.length) {
+        $("alerts").innerHTML = '<div class="empty">No alerts have been assigned to this hospital.</div>';
+        return;
+      }
+      $("alerts").innerHTML = sorted.map(({ alert, delivery }) => {
+        const data = alert.data || {};
+        const severity = alert.analysis?.severity || {};
+        const level = ["red", "orange", "green"].includes(severity.level) ? severity.level : "orange";
+        const conscious = data.conscious === true ? "Yes" : data.conscious === false ? "No" : "Unknown";
+        const bleeding = data.bleeding === true ? "Yes" : data.bleeding === false ? "No" : "Unknown";
+        const mapUrl = `https://maps.google.com/?q=${encodeURIComponent(data.lat)},${encodeURIComponent(data.lng)}`;
+        const routeLabel = delivery.route_type === "road" ? "Driving route" : "Straight-line fallback";
+        const smsLabel = delivery.sms_status === "accepted"
+          ? "SMS backup accepted"
+          : delivery.sms_status === "failed"
+            ? `SMS backup failed${delivery.sms_error ? `: ${delivery.sms_error}` : ""}`
+            : delivery.sms_status === "unavailable"
+              ? "No valid SMS number configured"
+              : `SMS backup ${delivery.sms_status || "pending"}`;
+        return `<article class="${delivery.dashboard_status === "acknowledged" ? "acknowledged" : ""}">
+          <div class="row">
+            <h3>Case ${esc(alert.id)}</h3>
+            <span class="chip ${level}">${esc(severity.level || "PENDING")} · ${esc(severity.score ?? "—")}/100</span>
+            <span class="chip ${delivery.dashboard_status === "acknowledged" ? "green" : ""}">${delivery.dashboard_status === "acknowledged" ? "ACKNOWLEDGED" : "NEW"}</span>
+          </div>
+          <div class="details">
+            <div class="detail"><span>Reported</span><strong>${esc(new Date(alert.received_at * 1000).toLocaleString())}</strong></div>
+            <div class="detail"><span>Location</span><strong>${esc(Number(data.lat).toFixed(5))}, ${esc(Number(data.lng).toFixed(5))}</strong></div>
+            <div class="detail"><span>Victims / consciousness</span><strong>${esc(data.victims ?? 1)} / ${conscious}</strong></div>
+            <div class="detail"><span>Bleeding</span><strong>${bleeding}</strong></div>
+            <div class="detail"><span>Distance to this hospital</span><strong>${esc(delivery.distance_km)} km · ${routeLabel}</strong></div>
+            <div class="detail"><span>SMS backup</span><strong>${esc(smsLabel)}</strong></div>
+          </div>
+          ${data.detection_reason ? `<p class="muted">${esc(data.detection_reason)}</p>` : ""}
+          <div class="actions">
+            <a href="${mapUrl}" target="_blank" rel="noopener">Open crash location in Maps</a>
+            ${delivery.dashboard_status !== "acknowledged" ? `<button data-ack="${esc(alert.id)}">Acknowledge case</button>` : ""}
+          </div>
+        </article>`;
+      }).join("");
+    }
+
+    async function loadInbox() {
+      const response = await fetch(apiUrl("/api/hospital/alerts"), { credentials: "include" });
+      if (response.status === 401) return showLogin();
+      if (!response.ok) throw new Error(`Could not load inbox (HTTP ${response.status}).`);
+      const items = await response.json();
+      entries.clear();
+      for (const item of items) entries.set(item.alert.id, item);
+      render();
+    }
+
+    function showInbox(name, demo = false) {
+      hospitalName = name;
+      $("hospitalTitle").textContent = name;
+      $("demoNotice").hidden = !demo;
+      $("login").hidden = true;
+      $("inbox").hidden = false;
+      $("logout").hidden = false;
+      void loadInbox().catch((error) => {
+        $("alerts").innerHTML = `<div class="empty">${esc(error.message)}</div>`;
+      });
+      connect();
+    }
+
+    function showLogin() {
+      if (socket) socket.close();
+      $("connection").textContent = "Offline";
+      $("login").hidden = false;
+      $("inbox").hidden = true;
+      $("logout").hidden = true;
+    }
+
+    function connect() {
+      if (socket) socket.close();
+      const url = new URL("/ws/hospital", API_BASE_URL || location.origin);
+      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      socket = new WebSocket(url);
+      socket.onopen = () => { $("connection").textContent = "Live"; };
+      socket.onclose = () => {
+        $("connection").textContent = "Reconnecting...";
+        if (!$("inbox").hidden) setTimeout(connect, 2500);
+      };
+      socket.onerror = () => socket.close();
+      socket.onmessage = (event) => {
+        const message = JSON.parse(event.data);
+        if (message.type === "hospital_snapshot") {
+          entries.clear();
+          for (const item of message.items) entries.set(item.alert.id, item);
+          render();
+        } else if (message.type === "hospital_alert_created") {
+          entries.set(message.item.alert.id, message.item);
+          render();
+        } else if (message.type === "hospital_alert_updated") {
+          const current = entries.get(message.delivery.alert_id);
+          if (current) {
+            current.delivery = message.delivery;
+            render();
+          } else {
+            void loadInbox();
+          }
+        }
+      };
+    }
+
+    $("loginForm").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = $("loginButton");
+      button.disabled = true;
+      $("loginError").textContent = "";
+      try {
+        const response = await fetch(apiUrl("/api/hospital/login"), {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            hospital_name: $("hospitalName").value.trim(),
+            access_code: $("accessCode").value,
+          }),
+        });
+        const result = await response.json();
+        if (!response.ok) {
+          const detail = typeof result.detail === "string" ? result.detail : "Sign in failed.";
+          throw new Error(detail);
+        }
+        $("accessCode").value = "";
+        showInbox(result.hospital, result.demo === true);
+      } catch (error) {
+        $("loginError").textContent = error instanceof Error ? error.message : String(error);
+      } finally {
+        button.disabled = false;
+      }
+    });
+
+    $("logout").addEventListener("click", async () => {
+      await fetch(apiUrl("/api/hospital/logout"), { method: "POST", credentials: "include" });
+      showLogin();
+    });
+
+    $("alerts").addEventListener("click", async (event) => {
+      const button = event.target.closest("[data-ack]");
+      if (!button) return;
+      button.disabled = true;
+      try {
+        const response = await fetch(
+          apiUrl(`/api/hospital/alerts/${encodeURIComponent(button.dataset.ack)}/ack`),
+          { method: "POST", credentials: "include" },
+        );
+        if (!response.ok) throw new Error(`Could not acknowledge case (HTTP ${response.status}).`);
+        const delivery = await response.json();
+        const current = entries.get(delivery.alert_id);
+        if (current) current.delivery = delivery;
+        render();
+      } catch (error) {
+        button.disabled = false;
+        window.alert(error instanceof Error ? error.message : String(error));
+      }
+    });
+
+    fetch(apiUrl("/api/hospital/me"), { credentials: "include" })
+      .then(async (response) => {
+        if (response.status === 401) return;
+        if (!response.ok) throw new Error(`Session check failed (HTTP ${response.status}).`);
+        const result = await response.json();
+        showInbox(result.hospital, result.demo === true);
+      })
+      .catch((error) => { $("loginError").textContent = error.message; });
+  </script>
+</body>
+</html>

@@ -44,9 +44,11 @@ class DetailsUpdate(BaseModel):
 
 class HospitalSmsRequest(BaseModel):
     alert_id: str = Field(min_length=1, max_length=64)
+
+
+class HospitalLoginIn(BaseModel):
     hospital_name: str = Field(min_length=1, max_length=200)
-    phone: str = Field(pattern=r"^\+[1-9]\d{7,14}$")
-    road_km: float = Field(ge=0, le=5000)
+    access_code: str = Field(min_length=1, max_length=256)
 
 
 class SignupIn(BaseModel):
