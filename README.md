@@ -6,6 +6,23 @@ victim page, dashboard, and a browser-based sensor detector. It is an
 experimental prototype, not a certified crash detector or an emergency
 dispatch service.
 
+## Screenshots
+
+These screenshots show the main victim flow and the dispatcher experience used
+for demo validation and project presentations.
+
+<div align="center">
+  <img src="docs/screenshots/mobile-login.png" alt="SolveX mobile login" width="220" />
+  <img src="docs/screenshots/mobile-crash-detected.png" alt="SolveX crash detected" width="220" />
+  <img src="docs/screenshots/mobile-alert-details.png" alt="SolveX emergency alert details" width="220" />
+</div>
+
+<div align="center">
+  <img src="docs/screenshots/mobile-detection-settings.png" alt="SolveX detection settings" width="260" />
+  <img src="docs/screenshots/dispatch-dashboard.png" alt="SolveX dispatch dashboard" width="420" />
+  <img src="docs/screenshots/hospital-alerts.png" alt="SolveX hospital alerts" width="420" />
+</div>
+
 ## Run locally on Windows
 
 Start the MongoDB Community Server Windows service, then run these commands in
