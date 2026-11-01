@@ -6,6 +6,10 @@ victim page, dashboard, and a browser-based sensor detector. It is an
 experimental prototype, not a certified crash detector or an emergency
 dispatch service.
 
+This project was built as a 3-day hackathon prototype to demonstrate a
+complete end-to-end emergency alert flow, from victim detection through
+hospital assignment and dashboard review.
+
 ## Screenshots
 
 These screenshots show the main victim flow and the dispatcher experience used
